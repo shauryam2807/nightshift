@@ -1,0 +1,11 @@
+{
+  "protocol": "omega-durable-task-schedule/v0",
+  "scheduleId": "bugdrill-nightly-schedule",
+  "taskId": "bugdrill-overnight-mutation-testing",
+  "cadence": "daily",
+  "epochPrefix": "bugdrill",
+  "metadata": {
+    "pipeline": "bugdrill",
+    "agents": ["scout", "writer"]
+  }
+}

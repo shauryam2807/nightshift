@@ -1,0 +1,32 @@
+{
+  "name": "bugdrill",
+  "version": "0.1.0",
+  "description": "Overnight mutation testing workflow built with Omega Scout and Writer agents",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "bugdrill": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "run:once": "node dist/index.js",
+    "run:tick": "node dist/cli.js tick",
+    "run:scout": "node dist/cli.js scout"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.7.0",
+    "@future-agi/omega-memory": "^1.7.0",
+    "@future-agi/omega-sdk": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}
