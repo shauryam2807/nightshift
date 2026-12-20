@@ -5,6 +5,11 @@ export default defineConfig({
     environment: "node",
     include: ["tests/**/*.test.ts"],
     clearMocks: true,
-    restoreMocks: true
+    restoreMocks: true,
+    coverage: {
+      provider: "v8",
+      reportsDirectory: "coverage",
+      reporter: ["text", "lcov"]
+    }
   }
 });
