@@ -376,6 +376,136 @@ describe("real mutation testing", () => {
     expect(loaded?.pendingMutation).toBeUndefined();
   }, 60_000);
 
+  it("crash-resumes after the first Writer item without redoing finished work", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-crash-resume-target-");
+    const runsDir = await makeTempDir("bugdrill-crash-resume-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const progressStore = new ProgressStore(runsDir);
+    const runId = "run-crash-resume";
+
+    const scanItems = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 30);
+    const survivedWorkItems = scanItems.slice(0, 3);
+    expect(survivedWorkItems.length).toBe(3);
+
+    const nowIso = new Date().toISOString();
+    const seededOutcomes = survivedWorkItems.map((w) => ({
+      itemId: w.id,
+      filePath: w.filePath,
+      line: w.line,
+      scoutStatus: "survived" as const,
+      scoutSummary: "Tests passed after applying mutant.",
+      completedAt: nowIso
+    }));
+
+    // Seed saved progress so runner skips the scout phase and immediately runs writer.
+    const seededProgress = await progressStore.save({
+      ...createInitialProgress(runId, targetRepoDir),
+      scoutCompleted: true,
+      scoutCompletedAt: nowIso,
+      workItems: survivedWorkItems,
+      completedItemIds: [],
+      outcomes: seededOutcomes
+    });
+
+    expect(seededProgress.scoutCompleted).toBe(true);
+    expect(seededProgress.completedItemIds.length).toBe(0);
+
+    // Scripted writer: whenever it sees itemId/filePath/line in the prompt,
+    // call record_mutation_result once.
+    const provider = functionModel(
+      {
+        id: "scripted:writer",
+        respond: (request: any, { call }: any) => {
+          const lastMessage = request.messages[request.messages.length - 1];
+          const hasToolOutput = request.messages.some((m: any) => m.role === "tool");
+          const promptText =
+            lastMessage && typeof lastMessage.content === "string" ? lastMessage.content : JSON.stringify(lastMessage?.content ?? "");
+
+          function parsePromptField(text: string, field: string): string {
+            const prefix = `${field}: `;
+            const line = text.split("\n").find((entry: string) => entry.startsWith(prefix));
+            return line ? line.slice(prefix.length).trim() : "";
+          }
+
+          if (!hasToolOutput && promptText.includes("call record_mutation_result")) {
+            const itemId = parsePromptField(promptText, "itemId");
+            const filePath = parsePromptField(promptText, "filePath");
+            const lineStr = parsePromptField(promptText, "line");
+            const line = Number.parseInt(lineStr, 10) || 1;
+
+            return {
+              toolCalls: [
+                {
+                  id: `tool:record:${call}`,
+                  name: "record_mutation_result",
+                  arguments: {
+                    itemId,
+                    filePath,
+                    line,
+                    status: "completed",
+                    summary: "Writer recorded regression plan.",
+                    suggestedTest: "expect(true).toBe(true)"
+                  }
+                }
+              ]
+            };
+          }
+
+          return "done";
+        }
+      } as { id: string; respond: any }
+    );
+
+    // 1) Crash after the first writer item completes.
+    const firstWriterItemId = survivedWorkItems[0].id;
+    await expect(
+      runBugDrill({
+        provider: provider as unknown as ModelProvider,
+        targetRepoDir,
+        sourceGlobs: ["src/**/*.ts"],
+        testCommand: "node -e \"process.exit(0)\"",
+        testTimeoutSec: 10,
+        maxMutantsPerNight: 30,
+        runsDir,
+        runId,
+        maxItemsPerRun: 10,
+        resume: true,
+        onAfterStep: (stepName) => {
+          if (stepName.startsWith(`writer:${firstWriterItemId}`)) {
+            throw new Error("Simulated crash");
+          }
+        }
+      })
+    ).rejects.toThrow("Simulated crash");
+
+    const afterCrash = await progressStore.load();
+    expect(afterCrash?.completedItemIds).toContain(firstWriterItemId);
+
+    // 2) Restart: scout should be skipped and already-completed writer item should be skipped.
+    const summary = await runBugDrill({
+      provider: provider as unknown as ModelProvider,
+      targetRepoDir,
+      sourceGlobs: ["src/**/*.ts"],
+      testCommand: "node -e \"process.exit(0)\"",
+      testTimeoutSec: 10,
+      maxMutantsPerNight: 30,
+      runsDir,
+      runId,
+      maxItemsPerRun: 10,
+      resume: true
+    });
+
+    expect(summary.skippedItemIds).toContain(firstWriterItemId);
+    expect(summary.processedItemIds).not.toContain(firstWriterItemId);
+
+    const logText = await readFile(summary.logFilePath, "utf8");
+    expect(logText).toContain("scout.skipped");
+    expect(logText).toContain("writer.item.skipped");
+  }, 180_000);
+
   it("kills a hanging test command after the timeout and reports timeout status", async () => {
     const targetRepoDir = await makeTempDir("bugdrill-timeout-");
     const runsDir = await makeTempDir("bugdrill-runs-");

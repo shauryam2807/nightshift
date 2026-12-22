@@ -126,6 +126,15 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
     }
   );
 
+  // When resuming with scout already finished, make that explicit in the log.
+  if (progress.scoutCompleted) {
+    await logger.log(
+      "scout",
+      "scout.skipped",
+      "Scout phase already completed; skipping scout phase."
+    );
+  }
+
   // Baseline test run on clean code (before mutating anything).
   if (!progress.scoutCompleted && progress.baselineTests === undefined) {
     const baselineResult = await runTestCommandOnce({
