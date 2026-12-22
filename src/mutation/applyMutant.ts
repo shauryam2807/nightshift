@@ -224,8 +224,7 @@ function killProcessTree(child: ReturnType<typeof spawn>, isWindows: boolean): v
   }
 
   if (isWindows) {
-    const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-    const taskkillExe = path.join(systemRoot, "System32", "taskkill.exe");
+    const taskkillExe = "C:\\Windows\\System32\\taskkill.exe";
     const killer = spawn(taskkillExe, ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
     killer.on("error", () => {
       try {
