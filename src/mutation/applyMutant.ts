@@ -425,6 +425,29 @@ async function runCommandWithTimeout(
   });
 }
 
+export async function runTestCommandOnce(opts: {
+  readonly testCommand: string;
+  readonly testTimeoutSec: number;
+  readonly cwd: string;
+}): Promise<{
+  readonly outcome: ScoutOutcomeStatus;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  const { testCommand, testTimeoutSec, cwd } = opts;
+  const timeoutMs = Math.max(1000, Math.floor(testTimeoutSec * 1000));
+
+  const startedAt = Date.now();
+  const { timedOut, exitCode, stdout, stderr, spawnError } = await runCommandWithTimeout(testCommand, timeoutMs, cwd);
+  const durationMs = Date.now() - startedAt;
+
+  const outcome: ScoutOutcomeStatus = timedOut ? "timeout" : spawnError ? "error" : exitCode === 0 ? "survived" : "killed";
+  return { outcome, exitCode, timedOut, durationMs, stdout, stderr };
+}
+
 export async function restorePendingMutantIfAny(opts: {
   readonly progress: BugDrillProgress;
   readonly progressStore: ProgressStore;

@@ -5,7 +5,7 @@ import { RunLogger } from "./logger.js";
 import { ProgressStore, createInitialProgress } from "./persistence.js";
 import { scanDirectoryForMutations } from "./scanner.js";
 import type { BugDrillProgress, MutationOutcome, MutationWorkItem, ScoutOutcomeStatus } from "./types.js";
-import { applyMutantAndTest, restorePendingMutantIfAny } from "./mutation/applyMutant.js";
+import { applyMutantAndTest, restorePendingMutantIfAny, runTestCommandOnce } from "./mutation/applyMutant.js";
 
 export interface RunBugDrillOptions {
   readonly provider: ModelProvider;
@@ -126,6 +126,49 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
     }
   );
 
+  // Baseline test run on clean code (before mutating anything).
+  if (!progress.scoutCompleted && progress.baselineTests === undefined) {
+    const baselineResult = await runTestCommandOnce({
+      testCommand: options.testCommand,
+      testTimeoutSec: options.testTimeoutSec,
+      cwd: options.targetRepoDir
+    });
+
+    progress = await progressStore.save({
+      ...progress,
+      baselineTests: {
+        command: options.testCommand,
+        outcome: baselineResult.outcome,
+        durationMs: baselineResult.durationMs,
+        completedAt: new Date().toISOString()
+      }
+    });
+
+    await logger.log("scout", "baseline.complete", "Baseline tests finished on clean code.", {
+      data: {
+        outcome: baselineResult.outcome,
+        durationMs: baselineResult.durationMs
+      }
+    });
+
+    if (baselineResult.outcome !== "survived") {
+      await logger.log(
+        "scout",
+        "baseline.fail",
+        "baseline tests fail - fix the target's tests first",
+        { level: "error", data: { outcome: baselineResult.outcome, durationMs: baselineResult.durationMs } }
+      );
+      await logger.flush();
+      throw new Error("baseline tests fail - fix the target's tests first");
+    }
+  }
+
+  const baselineDurationMs = progress.baselineTests?.durationMs ?? 0;
+  const effectiveTestTimeoutSec = Math.max(
+    options.testTimeoutSec,
+    Math.ceil((baselineDurationMs * 3) / 1000)
+  );
+
   let scoutRan = false;
   const skippedItemIds: string[] = [];
   const processedItemIds: string[] = [];
@@ -193,7 +236,7 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
         targetRepoDir: options.targetRepoDir,
         item,
         testCommand: options.testCommand,
-        testTimeoutSec: options.testTimeoutSec
+        testTimeoutSec: effectiveTestTimeoutSec
       });
 
       progress = nextProgress;

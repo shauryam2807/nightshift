@@ -18,6 +18,13 @@ export interface MutationWorkItem {
 }
 
 export type ScoutOutcomeStatus = "killed" | "survived" | "timeout" | "error";
+
+export interface BaselineTestResult {
+  readonly command: string;
+  readonly outcome: ScoutOutcomeStatus;
+  readonly durationMs: number;
+  readonly completedAt: string;
+}
 export type WriterOutcomeStatus = "completed" | "failed";
 
 export interface MutationOutcome {
@@ -53,6 +60,9 @@ export interface BugDrillProgress {
   readonly completedItemIds: readonly string[];
 
   readonly outcomes: readonly MutationOutcome[];
+
+  /** Baseline test result from running the target test command once on clean code. */
+  readonly baselineTests?: BaselineTestResult;
 
   /** Crash-safety marker written before editing a file. Cleared after restore. */
   readonly pendingMutation?: {

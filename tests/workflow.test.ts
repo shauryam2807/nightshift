@@ -275,6 +275,73 @@ describe("real mutation testing", () => {
     expect((await progressStore.load())?.pendingMutation).toBeUndefined();
   }, 60_000);
 
+  it("stops scout when baseline tests fail (and does not mutate any files)", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-baseline-fail-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const absFilePath = path.resolve(targetRepoDir, item.filePath);
+    const original = await readFile(absFilePath, "utf8");
+
+    const provider = functionModel({ id: "scripted:noop", respond: () => "done" } as { id: string; respond: any });
+
+    await expect(
+      runBugDrill({
+        provider: provider as unknown as ModelProvider,
+        targetRepoDir,
+        sourceGlobs: ["src/**/*.ts"],
+        testCommand: "node -e \"process.exit(1)\"",
+        testTimeoutSec: 10,
+        maxMutantsPerNight: 1,
+        runsDir,
+        runId: "run-baseline-fail",
+        scoutOnly: true,
+        resume: false
+      })
+    ).rejects.toThrow("baseline tests fail - fix the target's tests first");
+
+    // No mutation should have occurred.
+    expect(await readFile(absFilePath, "utf8")).toBe(original);
+
+    const store = new ProgressStore(runsDir);
+    const loaded = await store.load();
+    expect(loaded?.baselineTests).toBeDefined();
+    expect(loaded?.baselineTests?.outcome).not.toBe("survived");
+  }, 60_000);
+
+  it("records baseline when baseline tests pass and scan finds no mutants", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-baseline-pass-empty-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const provider = functionModel({ id: "scripted:noop", respond: () => "done" } as { id: string; respond: any });
+
+    const summary = await runBugDrill({
+      provider: provider as unknown as ModelProvider,
+      targetRepoDir,
+      sourceGlobs: ["__no_such_glob__/**/*.ts"],
+      testCommand: "node -e \"process.exit(0)\"",
+      testTimeoutSec: 10,
+      maxMutantsPerNight: 1,
+      runsDir,
+      runId: "run-baseline-pass-empty",
+      scoutOnly: true,
+      resume: false
+    });
+
+    expect(summary.progress.baselineTests).toBeDefined();
+    expect(summary.progress.baselineTests?.outcome).toBe("survived");
+    expect(summary.remainingItemIds.length).toBe(0);
+  }, 60_000);
+
   it("stops scout with a clear error when the test command cannot be spawned", async () => {
     const targetRepoDir = await makeTempDir("bugdrill-scout-error-");
     const runsDir = await makeTempDir("bugdrill-runs-");
@@ -302,7 +369,7 @@ describe("real mutation testing", () => {
         scoutOnly: true,
         resume: false
       })
-    ).rejects.toThrow(/failed to spawn/);
+    ).rejects.toThrow("baseline tests fail - fix the target's tests first");
 
     const store = new ProgressStore(runsDir);
     const loaded = await store.load();
