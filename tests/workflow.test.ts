@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
 import { scanDirectoryForMutations } from "../src/scanner.js";
 import { ProgressStore, createInitialProgress } from "../src/persistence.js";
 import { applyMutantAndTest, restorePendingMutantIfAny, mutateSourceTextForItemForTest } from "../src/mutation/applyMutant.js";
@@ -19,22 +19,30 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function copyDirRecursive(from: string, to: string): Promise<void> {
-  await import("node:fs/promises").then(async (fs) => {
-    const stat = await fs.stat(from);
-    if (!stat.isDirectory()) throw new Error("copyDirRecursive source must be directory");
+  const info = await stat(from);
+  if (!info.isDirectory()) throw new Error("copyDirRecursive source must be directory");
 
-    await fs.mkdir(to, { recursive: true });
-    const entries = await fs.readdir(from, { withFileTypes: true });
-    for (const entry of entries) {
-      const src = path.join(from, entry.name);
-      const dst = path.join(to, entry.name);
-      if (entry.isDirectory()) {
-        await copyDirRecursive(src, dst);
-      } else {
-        await fs.copyFile(src, dst);
-      }
+  await mkdir(to, { recursive: true });
+  const entries = await readdir(from, { withFileTypes: true });
+  for (const entry of entries) {
+    const src = path.join(from, entry.name);
+    const dst = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirRecursive(src, dst);
+    } else {
+      await copyFile(src, dst);
     }
-  });
+  }
+}
+
+async function initGitRepoWithCommit(dir: string): Promise<void> {
+  await execFileAsync("git", ["-C", dir, "init"]);
+  await execFileAsync("git", ["-C", dir, "add", "."]);
+  await execFileAsync(
+    "git",
+    ["-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "initial"],
+    { maxBuffer: 10_000_000 }
+  );
 }
 
 afterEach(async () => {
@@ -70,10 +78,11 @@ describe("real mutation testing", () => {
     expect(killedCandidate).toBeDefined();
     expect(survivedCandidate).toBeDefined();
 
-    // IMPORTANT: use the repo's real vitest.config.ts so `vitest/config` can be resolved.
-    const testCommand = `npx vitest run --root ${JSON.stringify(targetRepoDir)} --config ${JSON.stringify(
-      path.join(process.cwd(), "examples/sample-lib/vitest.config.ts")
-    )}`;
+    // IMPORTANT: run the workspace vitest binary with the repo's vitest.config.ts
+    // because applyMutantAndTest executes with cwd = targetRepoDir (which has no node_modules).
+    const vitestBin = path.join(process.cwd(), "node_modules/vitest/vitest.mjs");
+    const vitestConfig = path.join(process.cwd(), "examples/sample-lib/vitest.config.ts");
+    const testCommand = `node ${JSON.stringify(vitestBin)} run --root ${JSON.stringify(targetRepoDir)} --config ${JSON.stringify(vitestConfig)}`;
 
     const killedRun = await applyMutantAndTest({
       progress,
@@ -102,7 +111,9 @@ describe("real mutation testing", () => {
     }
     expect(survivedRun.status).toBe("survived");
 
-    // Final sanity: pending mutation marker should be cleared.
+    // Final sanity: pending mutation marker should be cleared both in memory and on disk.
+    expect(killedRun.progress.pendingMutation).toBeUndefined();
+    expect(survivedRun.progress.pendingMutation).toBeUndefined();
     const reloaded = await progressStore.load();
     expect(reloaded?.pendingMutation).toBeUndefined();
   }, 120_000);
@@ -114,12 +125,8 @@ describe("real mutation testing", () => {
     const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
     await copyDirRecursive(sampleLibRoot, targetRepoDir);
 
-    // Initialize a git repo so restorePendingMutantIfAny uses `git restore`.
-    await execFileAsync("git", ["-C", targetRepoDir, "init"]);
-    await execFileAsync("git", ["-C", targetRepoDir, "add", "."]);
-    await execFileAsync("git", ["-C", targetRepoDir, "commit", "-m", "initial"], { maxBuffer: 10_000_000 }).catch(() => {
-      // Some environments may require user.name/email; if commit fails, still run restore via working tree.
-    });
+    // Initialize a git repo so restorePendingMutantIfAny can fall back to `git restore` when no backup exists.
+    await initGitRepoWithCommit(targetRepoDir);
 
     const progressStore = new ProgressStore(runsDir);
     let progress = await progressStore.save(createInitialProgress("run-crash", targetRepoDir));
@@ -157,4 +164,113 @@ describe("real mutation testing", () => {
     const after = await progressStore.load();
     expect(after?.pendingMutation).toBeUndefined();
   }, 60_000);
+
+  it("preserves uncommitted edits when applying and restoring a mutant in a git repo", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-uncommitted-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+    await initGitRepoWithCommit(targetRepoDir);
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const absFilePath = path.resolve(targetRepoDir, item.filePath);
+    const original = await readFile(absFilePath, "utf8");
+    const edited = `${original}\n// uncommitted user edit\n`;
+    await writeFile(absFilePath, edited, "utf8");
+
+    const progressStore = new ProgressStore(runsDir);
+    const progress = await progressStore.save(createInitialProgress("run-uncommitted", targetRepoDir));
+
+    const result = await applyMutantAndTest({
+      progress,
+      progressStore,
+      runsDir,
+      targetRepoDir,
+      item,
+      testCommand: 'node -e "process.exit(0)"',
+      testTimeoutSec: 10
+    });
+
+    expect(result.status).toBe("survived");
+    const afterContent = await readFile(absFilePath, "utf8");
+    expect(afterContent).toBe(edited);
+
+    const backupPath = path.join(runsDir, "mutant-backups", "run-uncommitted", `${item.id}.bak`);
+    expect(await readFile(backupPath, "utf8")).toBe(edited);
+    expect((await progressStore.load())?.pendingMutation).toBeUndefined();
+  }, 60_000);
+
+  it("keeps the pending marker and throws when restore fails", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-restore-fail-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const progressStore = new ProgressStore(runsDir);
+    const initial = await progressStore.save(createInitialProgress("run-restore-fail", targetRepoDir));
+    const pendingMarker = {
+      marker: `mutant-applied ${item.filePath} ${item.id}`,
+      filePath: item.filePath,
+      itemId: item.id,
+      backupFile: "missing-backup.bak"
+    };
+    const withPending = await progressStore.setPendingMutation(initial, pendingMarker);
+
+    await expect(
+      restorePendingMutantIfAny({
+        progress: withPending,
+        progressStore,
+        targetRepoDir,
+        runsDir
+      })
+    ).rejects.toThrow(/Failed to restore/);
+
+    const reloaded = await progressStore.load();
+    expect(reloaded?.pendingMutation).toEqual(pendingMarker);
+  }, 60_000);
+
+  it("kills a hanging test command after the timeout and reports timeout status", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-timeout-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const absFilePath = path.resolve(targetRepoDir, item.filePath);
+    const original = await readFile(absFilePath, "utf8");
+
+    const progressStore = new ProgressStore(runsDir);
+    const progress = await progressStore.save(createInitialProgress("run-timeout", targetRepoDir));
+
+    const startedAt = Date.now();
+    const result = await applyMutantAndTest({
+      progress,
+      progressStore,
+      runsDir,
+      targetRepoDir,
+      item,
+      testCommand: 'node -e "setTimeout(() => {}, 30000)"',
+      testTimeoutSec: 1
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.timedOut).toBe(true);
+    expect(result.status).toBe("timeout");
+    expect(elapsedMs).toBeLessThan(15_000);
+    expect(await readFile(absFilePath, "utf8")).toBe(original);
+    expect((await progressStore.load())?.pendingMutation).toBeUndefined();
+  }, 30_000);
 });

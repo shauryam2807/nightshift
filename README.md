@@ -28,9 +28,9 @@ Overnight mutation testing powered by two cooperating agents built on **Omega** 
    ```
 
    Environment variables:
-   - `OMEGA_MODEL`: Model identifier in `provider:model` format (default: `google:gemini-3-flash`).
+   - `OMEGA_MODEL`: Model identifier in `provider:model` format (default: `openai:gpt-4o-mini`).
    - `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`: Provider API key (never committed).
-   - `BUGDRILL_TARGET_DIR`: Directory scanned by Scout (default: `./src`).
+   - `BUGDRILL_TARGET_REPO_DIR`: Target repository directory scanned by Scout (default: `./examples/sample-lib`).
    - `BUGDRILL_RUNS_DIR`: Directory for progress state, checkpoints, SQLite queue, and logs (default: `./runs`, gitignored).
    - `BUGDRILL_SCHEDULE_FILE`: Path to schedule JSON (default: `./nightly.schedule.json`).
 
@@ -85,6 +85,10 @@ See `AGENTS.md`:
 ## SonarQube
 
 `sonar-project.properties` is configured for `src/` and `tests/` with strict TypeScript checking enabled in `tsconfig.json`.
+
+## Built with
+
+Tirion wrote the code for this project.
 
 ## License
 

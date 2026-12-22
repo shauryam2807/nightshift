@@ -1,16 +1,15 @@
-import { readFile as readFileAsync, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { mkdir, readFile as readFileAsync, writeFile } from "node:fs/promises";
 import path from "node:path";
-import ts from "typescript";
-import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import ts from "typescript";
+import type { ProgressStore } from "../persistence.js";
 import { resolveSafePath } from "../security.js";
 import type { BugDrillProgress, MutationWorkItem, ScoutOutcomeStatus } from "../types.js";
-import type { ProgressStore } from "../persistence.js";
 
 const execFileAsync = promisify(execFile);
 
-function tokenKindFromText(tokenText: string): ts.SyntaxKind | null {
+function tokenKindFromText(tokenText: string): ts.BinaryOperator | null {
   switch (tokenText.trim()) {
     case "===":
       return ts.SyntaxKind.EqualsEqualsEqualsToken;
@@ -69,12 +68,7 @@ function mutateSourceText(sourceText: string, filePathForId: string, item: Mutat
           mutatedOperatorTokenKind !== null
         ) {
           didMutate = true;
-          return ts.factory.updateBinaryExpression(
-            node,
-            node.left,
-            ts.factory.createToken(mutatedOperatorTokenKind as any) as any,
-            node.right
-          );
+          return ts.factory.updateBinaryExpression(node, node.left, mutatedOperatorTokenKind, node.right);
         }
       }
 
@@ -109,6 +103,37 @@ function mutateSourceText(sourceText: string, filePathForId: string, item: Mutat
   return printer.printFile(transformed as ts.SourceFile);
 }
 
+function isNotFoundError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function normalizeLineEndings(value: string): string {
+  return value.replace(/\r\n/g, "\n");
+}
+
+function normalizeErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function getBackupRoot(runsDir: string, runId: string): string {
+  return resolveSafePath(runsDir, path.join("mutant-backups", runId));
+}
+
+function getBackupPath(runsDir: string, runId: string, backupFile: string): string {
+  return resolveSafePath(getBackupRoot(runsDir, runId), backupFile);
+}
+
+async function readBackupIfExists(backupPath: string): Promise<string | undefined> {
+  try {
+    return await readFileAsync(backupPath, "utf8");
+  } catch (error: unknown) {
+    if (isNotFoundError(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 async function isGitRepo(dir: string): Promise<boolean> {
   try {
     await execFileAsync("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]);
@@ -118,20 +143,129 @@ async function isGitRepo(dir: string): Promise<boolean> {
   }
 }
 
-async function restoreFileUsingGit(targetRepoDir: string, relativeFilePath: string): Promise<void> {
-  // Use modern git restore. If it fails, surface the error.
+async function restoreFileFromGitHead(targetRepoDir: string, relativeFilePath: string): Promise<string> {
   await execFileAsync(
     "git",
     ["-C", targetRepoDir, "restore", "--worktree", "--source=HEAD", "--", relativeFilePath],
     { maxBuffer: 10_000_000 }
   );
+  const posixPath = relativeFilePath.replace(/\\/g, "/");
+  const { stdout } = await execFileAsync(
+    "git",
+    ["-C", targetRepoDir, "show", `HEAD:${posixPath}`],
+    { maxBuffer: 10_000_000 }
+  );
+  return stdout;
 }
 
-async function runCommandWithTimeout(command: string, timeoutMs: number, cwd: string): Promise<{ timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }> {
+async function restoreVerifiedOrThrow(opts: {
+  readonly runsDir: string;
+  readonly runId: string;
+  readonly targetRepoDir: string;
+  readonly filePath: string;
+  readonly itemId: string;
+  readonly backupFile?: string;
+  readonly expectedOriginal?: string;
+}): Promise<void> {
+  const { runsDir, runId, targetRepoDir, filePath, itemId, backupFile, expectedOriginal } = opts;
+  const absFilePath = resolveSafePath(targetRepoDir, filePath);
+  const context = `${filePath} (mutant ${itemId})`;
+
+  try {
+    let backupContent: string | undefined;
+    if (backupFile !== undefined) {
+      const backupPath = getBackupPath(runsDir, runId, backupFile);
+      backupContent = await readBackupIfExists(backupPath);
+    }
+
+    if (backupContent !== undefined) {
+      if (expectedOriginal !== undefined && backupContent !== expectedOriginal) {
+        throw new Error(`Backup content does not match original for ${context}`);
+      }
+      await writeFile(absFilePath, backupContent, "utf8");
+      const restoredContent = await readFileAsync(absFilePath, "utf8");
+      if (restoredContent !== backupContent) {
+        throw new Error(`Restored content mismatch for ${context}`);
+      }
+      return;
+    }
+
+    // Fallback to git only when no backup exists.
+    const gitOk = await isGitRepo(targetRepoDir);
+    if (!gitOk) {
+      throw new Error(`No backup found for ${context} and target is not a git repository`);
+    }
+
+    const headContent = await restoreFileFromGitHead(targetRepoDir, filePath);
+    const actualContent = await readFileAsync(absFilePath, "utf8");
+    const matches =
+      expectedOriginal !== undefined
+        ? actualContent === expectedOriginal
+        : normalizeLineEndings(actualContent) === normalizeLineEndings(headContent);
+    if (!matches) {
+      throw new Error(`Restored content mismatch for ${context}`);
+    }
+  } catch (error: unknown) {
+    const message = `Failed to restore ${context}: ${normalizeErrorMessage(error)}`;
+    console.error(message);
+    throw new Error(message, { cause: error });
+  }
+}
+
+function killProcessTree(child: ReturnType<typeof spawn>, isWindows: boolean): void {
+  const pid = child.pid;
+  if (pid === undefined) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (isWindows) {
+    const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+    killer.on("error", () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    return;
+  }
+
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function runCommandWithTimeout(
+  command: string,
+  timeoutMs: number,
+  cwd: string
+): Promise<{ timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }> {
+  const isWindows = process.platform === "win32";
+
   return await new Promise((resolve) => {
-    const child = spawn(command, { shell: true, cwd });
+    const child = spawn(command, { shell: true, cwd, detached: !isWindows });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (result: { timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
 
     child.stdout?.on("data", (d) => {
       stdout += String(d);
@@ -141,21 +275,16 @@ async function runCommandWithTimeout(command: string, timeoutMs: number, cwd: st
     });
 
     const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      timedOut = true;
+      killProcessTree(child, isWindows);
     }, timeoutMs);
 
     child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ timedOut: code === null, exitCode: code, stdout, stderr });
+      finish({ timedOut, exitCode: code, stdout, stderr });
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ timedOut: false, exitCode: 1, stdout, stderr: String(err) });
+      finish({ timedOut, exitCode: 1, stdout, stderr: String(err) });
     });
   });
 }
@@ -170,32 +299,16 @@ export async function restorePendingMutantIfAny(opts: {
   const pending = progress.pendingMutation;
   if (!pending) return progress;
 
-  const absFilePath = path.resolve(targetRepoDir, pending.filePath);
+  await restoreVerifiedOrThrow({
+    runsDir,
+    runId: progress.runId,
+    targetRepoDir,
+    filePath: pending.filePath,
+    itemId: pending.itemId,
+    ...(pending.backupFile === undefined ? {} : { backupFile: pending.backupFile })
+  });
 
-  const gitOk = await isGitRepo(targetRepoDir);
-  try {
-    if (gitOk) {
-      await restoreFileUsingGit(targetRepoDir, pending.filePath);
-    } else if (pending.backupFile) {
-      const backupRoot = resolveSafePath(runsDir, path.join("mutant-backups", progress.runId));
-      const backupPath = path.join(backupRoot, pending.backupFile);
-      const backupExists = await (async () => {
-        try {
-          await readFileAsync(backupPath, "utf8");
-          return true;
-        } catch {
-          return false;
-        }
-      })();
-      if (backupExists) {
-        const backupContent = await readFileAsync(backupPath, "utf8");
-        await writeFile(absFilePath, backupContent, "utf8");
-      }
-    }
-  } finally {
-    // Always clear the marker, even if restore partially fails.
-    return await progressStore.setPendingMutation(progress, undefined);
-  }
+  return await progressStore.setPendingMutation(progress, undefined);
 }
 
 export async function applyMutantAndTest(opts: {
@@ -216,33 +329,32 @@ export async function applyMutantAndTest(opts: {
 }> {
   const { progress, progressStore, runsDir, targetRepoDir, item, testCommand, testTimeoutSec } = opts;
 
-  const absFilePath = path.resolve(targetRepoDir, item.filePath);
-
-  const gitOk = await isGitRepo(targetRepoDir);
-  const backupRoot = resolveSafePath(runsDir, path.join("mutant-backups", progress.runId));
+  const absFilePath = resolveSafePath(targetRepoDir, item.filePath);
+  const backupRoot = getBackupRoot(runsDir, progress.runId);
   const backupFileName = `${item.id}.bak`;
-  const backupPath = path.join(backupRoot, backupFileName);
+  const backupPath = resolveSafePath(backupRoot, backupFileName);
 
   const originalText = await readFileAsync(absFilePath, "utf8");
   const mutatedText = mutateSourceText(originalText, item.filePath, item);
 
-  const marker = `mutant-applied ${item.filePath} ${item.id}`;
-  let pendingBackupFile: string | undefined;
-
-  if (!gitOk) {
-    // Save backup so we can restore on non-git targets.
-    await (await import("node:fs/promises")).mkdir(backupRoot, { recursive: true });
-    await writeFile(backupPath, originalText, "utf8");
-    pendingBackupFile = backupFileName;
-  }
+  // ALWAYS save a backup of the original file before mutating (git repo or not).
+  await mkdir(backupRoot, { recursive: true });
+  await writeFile(backupPath, originalText, "utf8");
 
   // Crash-safety marker BEFORE editing.
-  const pendingMarker =
-    pendingBackupFile === undefined
-      ? { marker, filePath: item.filePath, itemId: item.id }
-      : { marker, filePath: item.filePath, itemId: item.id, backupFile: pendingBackupFile };
+  const marker = `mutant-applied ${item.filePath} ${item.id}`;
+  let nextProgress = await progressStore.setPendingMutation(progress, {
+    marker,
+    filePath: item.filePath,
+    itemId: item.id,
+    backupFile: backupFileName
+  });
 
-  let nextProgress = await progressStore.setPendingMutation(progress, pendingMarker);
+  let outcome:
+    | { status: ScoutOutcomeStatus; exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }
+    | undefined;
+  let runError: unknown;
+  let hasRunError = false;
 
   try {
     await writeFile(absFilePath, mutatedText, "utf8");
@@ -251,24 +363,32 @@ export async function applyMutantAndTest(opts: {
     const { timedOut, exitCode, stdout, stderr } = await runCommandWithTimeout(
       testCommand,
       timeoutMs,
-      process.cwd()
+      targetRepoDir
     );
 
     const status: ScoutOutcomeStatus = timedOut ? "timeout" : exitCode === 0 ? "survived" : "killed";
-    return { progress: nextProgress, status, exitCode, timedOut, stdout, stderr };
+    outcome = { status, exitCode, timedOut, stdout, stderr };
+  } catch (error: unknown) {
+    runError = error;
+    hasRunError = true;
   } finally {
-    // ALWAYS restore.
-    try {
-      if (gitOk) {
-        await restoreFileUsingGit(targetRepoDir, item.filePath);
-      } else {
-        const backupContent = await readFileAsync(backupPath, "utf8");
-        await writeFile(absFilePath, backupContent, "utf8");
-      }
-    } catch {
-      // best-effort restore
-    }
+    // Restore from backup first; clear the marker only after verification succeeds.
+    await restoreVerifiedOrThrow({
+      runsDir,
+      runId: progress.runId,
+      targetRepoDir,
+      filePath: item.filePath,
+      itemId: item.id,
+      backupFile: backupFileName,
+      expectedOriginal: originalText
+    });
 
     nextProgress = await progressStore.setPendingMutation(nextProgress, undefined);
   }
+
+  if (hasRunError) {
+    throw runError;
+  }
+
+  return { progress: nextProgress, ...outcome! };
 }

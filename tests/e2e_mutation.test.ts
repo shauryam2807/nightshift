@@ -45,9 +45,11 @@ describe("end-to-end runBugDrill", () => {
     const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
     await copyDirRecursive(sampleLibRoot, targetRepoDir);
 
-    const testCommand = `npx vitest run --root ${JSON.stringify(
+    const vitestBin = path.join(process.cwd(), "node_modules/vitest/vitest.mjs");
+    const vitestConfig = path.join(process.cwd(), "examples/sample-lib/vitest.config.ts");
+    const testCommand = `node ${JSON.stringify(vitestBin)} run --root ${JSON.stringify(
       targetRepoDir
-    )} --config ${JSON.stringify(path.join(process.cwd(), "examples/sample-lib/vitest.config.ts"))}`;
+    )} --config ${JSON.stringify(vitestConfig)}`;
 
     // Scripted Writer: whenever it sees itemId/filePath/line in the prompt,
     // call record_mutation_result once. After tool output, return "done".
