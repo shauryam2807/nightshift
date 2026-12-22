@@ -17,7 +17,7 @@ export interface MutationWorkItem {
   readonly snippet: string;
 }
 
-export type ScoutOutcomeStatus = "killed" | "survived" | "timeout";
+export type ScoutOutcomeStatus = "killed" | "survived" | "timeout" | "error";
 export type WriterOutcomeStatus = "completed" | "failed";
 
 export interface MutationOutcome {
@@ -109,7 +109,7 @@ export interface BugDrillSummaryConfig {
 }
 
 export interface BugDrillTestRunResult {
-  readonly status: "killed" | "survived" | "timeout";
+  readonly status: "killed" | "survived" | "timeout" | "error";
   readonly completedAt: string;
   readonly details?: string;
 }

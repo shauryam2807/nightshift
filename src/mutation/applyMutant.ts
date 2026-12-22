@@ -315,23 +315,87 @@ function parseCommandLine(command: string): { file: string; args: string[] } {
   return { file: fileToken, args };
 }
 
+async function resolveTestCommandExecutableAndArgs(opts: {
+  readonly commandToken: string;
+  readonly commandArgs: string[];
+  readonly cwd: string;
+}): Promise<{ file: string; args: string[] }> {
+  const { commandToken, commandArgs, cwd } = opts;
+
+  // Common pattern in test commands: `node <script> ...`.
+  // If the user already asked for node explicitly, run it directly via process.execPath.
+  if (commandToken === "node" || commandToken === "node.exe") {
+    return { file: process.execPath, args: commandArgs };
+  }
+
+  const tokenLooksLikePath =
+    commandToken.includes("\\") ||
+    commandToken.includes("/") ||
+    commandToken.startsWith("./") ||
+    commandToken.startsWith("../") ||
+    commandToken === "." ||
+    commandToken === "..";
+
+  // If the user gave an explicit path, run it directly.
+  if (tokenLooksLikePath) {
+    const resolved = path.resolve(cwd, commandToken);
+    return { file: resolved, args: commandArgs };
+  }
+
+  // Otherwise, resolve the command from the local npm-installed bin wrappers
+  // (relative to the BugDrill workspace root, not the target repo cwd).
+  const binDir = path.resolve(process.cwd(), "node_modules", ".bin");
+  const binCmd = path.join(binDir, `${commandToken}.cmd`);
+
+  try {
+    const wrapper = await readFileAsync(binCmd, "utf8");
+
+    // Example (vitest.cmd): %dp0%\..\vitest\vitest.mjs
+    // We extract the node script path and run it via process.execPath.
+    const match = wrapper.match(/%dp0%\\\.\.\\([^"\r\n]+?\.(?:mjs|js|cjs))/i);
+    if (match && match[1]) {
+      const relativeScriptPath = match[1];
+      const wrapperDir = path.dirname(binCmd);
+      const scriptPath = path.resolve(wrapperDir, "..", relativeScriptPath);
+      return { file: process.execPath, args: [scriptPath, ...commandArgs] };
+    }
+  } catch {
+    // ignore and fall back
+  }
+
+  // Fallback: execute whatever is in node_modules/.bin/<commandToken>.
+  // On Windows, this may still fail if it's a non-executable wrapper.
+  return { file: path.join(binDir, commandToken), args: commandArgs };
+}
+
 async function runCommandWithTimeout(
   command: string,
   timeoutMs: number,
   cwd: string
-): Promise<{ timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }> {
+): Promise<{ timedOut: boolean; exitCode: number | null; stdout: string; stderr: string; spawnError: boolean }> {
   const isWindows = process.platform === "win32";
 
-  const { file, args } = parseCommandLine(command);
+  const parsed = parseCommandLine(command);
+  const resolved = await resolveTestCommandExecutableAndArgs({
+    commandToken: parsed.file,
+    commandArgs: parsed.args,
+    cwd
+  });
 
   return await new Promise((resolve) => {
-    const child = spawn(file, args, { cwd, detached: !isWindows, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(resolved.file, resolved.args, { cwd, detached: !isWindows, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
 
-    const finish = (result: { timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }): void => {
+    const finish = (result: {
+      timedOut: boolean;
+      exitCode: number | null;
+      stdout: string;
+      stderr: string;
+      spawnError: boolean;
+    }): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -351,11 +415,12 @@ async function runCommandWithTimeout(
     }, timeoutMs);
 
     child.on("close", (code) => {
-      finish({ timedOut, exitCode: code, stdout, stderr });
+      finish({ timedOut, exitCode: code, stdout, stderr, spawnError: false });
     });
 
     child.on("error", (err) => {
-      finish({ timedOut, exitCode: 1, stdout, stderr: String(err) });
+      console.error(`Failed to spawn test command: ${command}`);
+      finish({ timedOut, exitCode: null, stdout, stderr: String(err), spawnError: true });
     });
   });
 }
@@ -431,13 +496,19 @@ export async function applyMutantAndTest(opts: {
     await writeFile(absFilePath, mutatedText, "utf8");
 
     const timeoutMs = Math.max(1000, Math.floor(testTimeoutSec * 1000));
-    const { timedOut, exitCode, stdout, stderr } = await runCommandWithTimeout(
+    const { timedOut, exitCode, stdout, stderr, spawnError } = await runCommandWithTimeout(
       testCommand,
       timeoutMs,
       targetRepoDir
     );
 
-    const status: ScoutOutcomeStatus = timedOut ? "timeout" : exitCode === 0 ? "survived" : "killed";
+    const status: ScoutOutcomeStatus = timedOut
+      ? "timeout"
+      : spawnError
+        ? "error"
+        : exitCode === 0
+          ? "survived"
+          : "killed";
     outcome = { status, exitCode, timedOut, stdout, stderr };
   } catch (error: unknown) {
     runError = error;

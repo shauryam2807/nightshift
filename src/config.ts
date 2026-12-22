@@ -5,7 +5,7 @@ import type { BugDrillConfig } from "./types.js";
 const DEFAULT_CONFIG = {
   targetRepoDir: "./examples/sample-lib",
   sourceGlobs: ["src/**/*.ts"],
-  testCommand: "npx vitest run --root examples/sample-lib --config examples/sample-lib/vitest.config.ts",
+  testCommand: "vitest run --root . --config vitest.config.ts",
   testTimeoutSec: 10,
   maxMutantsPerNight: 25
 } as const;

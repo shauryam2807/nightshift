@@ -4,6 +4,9 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { functionModel } from "@future-agi/omega-core/testing";
+import type { ModelProvider } from "@future-agi/omega-core";
+import { runBugDrill } from "../src/runner.js";
 import { scanDirectoryForMutations } from "../src/scanner.js";
 import { ProgressStore, createInitialProgress } from "../src/persistence.js";
 import { applyMutantAndTest, restorePendingMutantIfAny, mutateSourceTextForItemForTest } from "../src/mutation/applyMutant.js";
@@ -236,6 +239,74 @@ describe("real mutation testing", () => {
 
     const reloaded = await progressStore.load();
     expect(reloaded?.pendingMutation).toEqual(pendingMarker);
+  }, 60_000);
+
+  it("reports error when the test command cannot be spawned", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-missing-cmd-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const absFilePath = path.resolve(targetRepoDir, item.filePath);
+    const original = await readFile(absFilePath, "utf8");
+
+    const progressStore = new ProgressStore(runsDir);
+    const progress = await progressStore.save(createInitialProgress("run-missing-cmd", targetRepoDir));
+
+    const result = await applyMutantAndTest({
+      progress,
+      progressStore,
+      runsDir,
+      targetRepoDir,
+      item,
+      testCommand: "definitely_missing_command --help",
+      testTimeoutSec: 10
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBeNull();
+    expect(result.status).toBe("error");
+    expect(await readFile(absFilePath, "utf8")).toBe(original);
+    expect((await progressStore.load())?.pendingMutation).toBeUndefined();
+  }, 60_000);
+
+  it("stops scout with a clear error when the test command cannot be spawned", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-scout-error-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    const provider = functionModel(
+      {
+        id: "scripted:noop",
+        respond: () => "done"
+      } as { id: string; respond: any }
+    );
+
+    await expect(
+      runBugDrill({
+        provider: provider as unknown as ModelProvider,
+        targetRepoDir,
+        sourceGlobs: ["src/**/*.ts"],
+        testCommand: "definitely_missing_command --help",
+        testTimeoutSec: 10,
+        maxMutantsPerNight: 1,
+        runsDir,
+        runId: "run-scout-error",
+        scoutOnly: true,
+        resume: false
+      })
+    ).rejects.toThrow(/failed to spawn/);
+
+    const store = new ProgressStore(runsDir);
+    const loaded = await store.load();
+    expect(loaded?.pendingMutation).toBeUndefined();
   }, 60_000);
 
   it("kills a hanging test command after the timeout and reports timeout status", async () => {

@@ -78,6 +78,8 @@ function describeScoutOutcome(status: ScoutOutcomeStatus): string {
       return "Tests passed after applying mutant.";
     case "timeout":
       return "Test run exceeded timeout.";
+    case "error":
+      return "Test command failed to spawn (runner error).";
   }
 }
 
@@ -195,6 +197,19 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
       });
 
       progress = nextProgress;
+
+      if (status === "error") {
+        await logger.log(
+          "scout",
+          "mutant.error",
+          `Aborting scout: testCommand failed to spawn for mutant ${item.id}.`,
+          {
+            level: "error",
+            data: { itemId: item.id, testCommand: options.testCommand }
+          }
+        );
+        throw new Error(`Test command failed to spawn for mutant ${item.id}. Aborting scout.`);
+      }
 
       const scoutOutcome: MutationOutcome = {
         itemId: item.id,
