@@ -1,0 +1,7 @@
+{
+  "targetRepoDir": "./examples/sample-lib",
+  "sourceGlobs": ["src/**/*.ts"],
+  "testCommand": "npx vitest run --root examples/sample-lib --config examples/sample-lib/vitest.config.ts",
+  "testTimeoutSec": 10,
+  "maxMutantsPerNight": 25
+}

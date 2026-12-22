@@ -2,9 +2,13 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { functionModel } from "@future-agi/omega-core/testing";
-import { CheckpointStore, ProgressStore } from "../src/persistence.js";
-import { runBugDrill } from "../src/runner.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { scanDirectoryForMutations } from "../src/scanner.js";
+import { ProgressStore, createInitialProgress } from "../src/persistence.js";
+import { applyMutantAndTest, restorePendingMutantIfAny, mutateSourceTextForItemForTest } from "../src/mutation/applyMutant.js";
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 
@@ -14,147 +18,143 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-function parsePromptField(text: string, field: string): string {
-  const prefix = `${field}: `;
-  const line = text.split("\n").find((entry) => entry.startsWith(prefix));
-  return line ? line.slice(prefix.length).trim() : "";
-}
+async function copyDirRecursive(from: string, to: string): Promise<void> {
+  await import("node:fs/promises").then(async (fs) => {
+    const stat = await fs.stat(from);
+    if (!stat.isDirectory()) throw new Error("copyDirRecursive source must be directory");
 
-function createScriptedBugDrillProvider() {
-  const callLog: string[] = [];
-
-  const provider = functionModel({
-    id: "scripted:bugdrill",
-    respond: (request, { call }) => {
-      const lastMessage = request.messages[request.messages.length - 1];
-      const hasToolOutput = request.messages.some((message) => message.role === "tool");
-      const promptText =
-        lastMessage && typeof lastMessage.content === "string"
-          ? lastMessage.content
-          : JSON.stringify(lastMessage?.content ?? "");
-
-      if (!hasToolOutput && promptText.includes("scan_mutation_targets")) {
-        callLog.push("scout:scan");
-        return {
-          toolCalls: [
-            {
-              id: `tool:scan:${call}`,
-              name: "scan_mutation_targets",
-              arguments: { maxItems: 10 }
-            }
-          ]
-        };
+    await fs.mkdir(to, { recursive: true });
+    const entries = await fs.readdir(from, { withFileTypes: true });
+    for (const entry of entries) {
+      const src = path.join(from, entry.name);
+      const dst = path.join(to, entry.name);
+      if (entry.isDirectory()) {
+        await copyDirRecursive(src, dst);
+      } else {
+        await fs.copyFile(src, dst);
       }
-
-      if (!hasToolOutput && promptText.includes("record_mutation_result")) {
-        const itemId = parsePromptField(promptText, "itemId");
-        const filePath = parsePromptField(promptText, "filePath");
-        const line = Number.parseInt(parsePromptField(promptText, "line"), 10) || 1;
-        callLog.push(`writer:${itemId}`);
-        return {
-          toolCalls: [
-            {
-              id: `tool:record:${call}`,
-              name: "record_mutation_result",
-              arguments: {
-                itemId,
-                filePath,
-                line,
-                status: "completed",
-                summary: `Add boundary test for ${itemId}`,
-                suggestedTest: `expect(target()).toBeDefined(); // kills ${itemId}`
-              }
-            }
-          ]
-        };
-      }
-
-      return "done";
     }
   });
-
-  return { provider, callLog };
 }
 
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-describe("BugDrill two-agent workflow", () => {
-  it("resumes from saved progress after a simulated crash without redoing finished work", async () => {
-    const targetDir = await makeTempDir("bugdrill-target-");
+describe("real mutation testing", () => {
+  it("detects killed vs survived mutants on examples/sample-lib", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-target-");
     const runsDir = await makeTempDir("bugdrill-runs-");
 
-    await writeFile(
-      path.join(targetDir, "rules.ts"),
-      [
-        "export function evaluate(score: number): boolean {",
-        "  if (score >= 50) {",
-        "    return true;",
-        "  }",
-        "  return score === 0;",
-        "}"
-      ].join("\n"),
-      "utf8"
-    );
-
-    const first = createScriptedBugDrillProvider();
-    let writerStepsBeforeCrash = 0;
-
-    await expect(
-      runBugDrill({
-        provider: first.provider,
-        targetDir,
-        runsDir,
-        runId: "crash-test",
-        onAfterStep: (stepName) => {
-          if (stepName.startsWith("writer:")) {
-            writerStepsBeforeCrash += 1;
-            if (writerStepsBeforeCrash === 1) {
-              throw new Error("Simulated process crash after first item");
-            }
-          }
-        }
-      })
-    ).rejects.toThrow(/Simulated process crash/);
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
 
     const progressStore = new ProgressStore(runsDir);
-    const midProgress = await progressStore.load();
-    expect(midProgress?.scoutCompleted).toBe(true);
-    expect(midProgress?.workItems).toHaveLength(3);
-    expect(midProgress?.completedItemIds).toHaveLength(1);
-    expect(midProgress?.finished).toBe(false);
+    const progress = await progressStore.save(createInitialProgress("run-sample", targetRepoDir));
 
-    const checkpointStore = new CheckpointStore(runsDir);
-    const savedCheckpoint = await checkpointStore.load();
-    expect(savedCheckpoint).toBeDefined();
+    // Sample-lib is tiny; scan more so we can deterministically select mutants.
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 200);
+    expect(items.length).toBeGreaterThan(0);
 
-    const completedBeforeCrash = midProgress?.completedItemIds[0] ?? "";
-    const second = createScriptedBugDrillProvider();
+    const killedCandidate = items.find(
+      (i) => i.kind === "comparison" && i.original === ">=" && i.mutated === "<"
+    );
+    const survivedCandidate = items.find(
+      (i) =>
+        i.kind === "boolean_literal" &&
+        i.original === "true" &&
+        i.mutated === "false" &&
+        i.snippet.includes("DEFAULT_FLAG")
+    );
 
-    const resumedSummary = await runBugDrill({
-      provider: second.provider,
-      targetDir,
+    expect(killedCandidate).toBeDefined();
+    expect(survivedCandidate).toBeDefined();
+
+    // IMPORTANT: use the repo's real vitest.config.ts so `vitest/config` can be resolved.
+    const testCommand = `npx vitest run --root ${JSON.stringify(targetRepoDir)} --config ${JSON.stringify(
+      path.join(process.cwd(), "examples/sample-lib/vitest.config.ts")
+    )}`;
+
+    const killedRun = await applyMutantAndTest({
+      progress,
+      progressStore,
       runsDir,
-      resume: true
+      targetRepoDir,
+      item: killedCandidate!,
+      testCommand,
+      testTimeoutSec: 30
     });
 
-    expect(resumedSummary.resumed).toBe(true);
-    expect(resumedSummary.scoutRan).toBe(false);
-    expect(resumedSummary.skippedItemIds).toEqual([completedBeforeCrash]);
-    expect(resumedSummary.processedItemIds).toHaveLength(2);
-    expect(resumedSummary.remainingItemIds).toHaveLength(0);
-    expect(resumedSummary.progress.finished).toBe(true);
+    const survivedRun = await applyMutantAndTest({
+      progress: killedRun.progress,
+      progressStore,
+      runsDir,
+      targetRepoDir,
+      item: survivedCandidate!,
+      testCommand,
+      testTimeoutSec: 30
+    });
 
-    expect(second.callLog).not.toContain("scout:scan");
-    expect(second.callLog).not.toContain(`writer:${completedBeforeCrash}`);
-    expect(second.callLog).toHaveLength(2);
+    expect(killedRun.status).toBe("killed");
+    if (survivedRun.status !== "survived") {
+      // eslint-disable-next-line no-console
+      console.error("survivedCandidate stderr:\n" + survivedRun.stderr);
+    }
+    expect(survivedRun.status).toBe("survived");
 
-    const logContent = await readFile(resumedSummary.logFilePath, "utf8");
-    const logLines = logContent.trim().split("\n").map((line) => JSON.parse(line) as { timestamp: string; step: string });
-    expect(logLines.some((entry) => entry.step === "scout.skipped")).toBe(true);
-    expect(logLines.some((entry) => entry.step === "writer.item.skipped")).toBe(true);
-    expect(logLines.some((entry) => entry.step === "checkpoint.saved")).toBe(true);
-    expect(logLines.every((entry) => !Number.isNaN(Date.parse(entry.timestamp)))).toBe(true);
-  });
+    // Final sanity: pending mutation marker should be cleared.
+    const reloaded = await progressStore.load();
+    expect(reloaded?.pendingMutation).toBeUndefined();
+  }, 120_000);
+
+  it("restores files after a simulated crash between apply and restore", async () => {
+    const targetRepoDir = await makeTempDir("bugdrill-git-target-");
+    const runsDir = await makeTempDir("bugdrill-runs-");
+
+    const sampleLibRoot = path.resolve(process.cwd(), "examples/sample-lib");
+    await copyDirRecursive(sampleLibRoot, targetRepoDir);
+
+    // Initialize a git repo so restorePendingMutantIfAny uses `git restore`.
+    await execFileAsync("git", ["-C", targetRepoDir, "init"]);
+    await execFileAsync("git", ["-C", targetRepoDir, "add", "."]);
+    await execFileAsync("git", ["-C", targetRepoDir, "commit", "-m", "initial"], { maxBuffer: 10_000_000 }).catch(() => {
+      // Some environments may require user.name/email; if commit fails, still run restore via working tree.
+    });
+
+    const progressStore = new ProgressStore(runsDir);
+    let progress = await progressStore.save(createInitialProgress("run-crash", targetRepoDir));
+
+    const items = await scanDirectoryForMutations(targetRepoDir, ["src/**/*.ts"], 5);
+    const item = items[0];
+    expect(item).toBeDefined();
+
+    const absFilePath = path.resolve(targetRepoDir, item.filePath);
+    const original = await readFile(absFilePath, "utf8");
+    const mutated = mutateSourceTextForItemForTest({ fileContent: original, filePath: item.filePath, item });
+
+    // Simulate crash: mutated file + pending marker.
+    await writeFile(absFilePath, mutated, "utf8");
+    const marker = `mutant-applied ${item.filePath} ${item.id}`;
+    progress = await progressStore.setPendingMutation(progress, { marker, filePath: item.filePath, itemId: item.id });
+
+    // Simulate restart: reload progress and restore pending mutant.
+    const loaded = await progressStore.load();
+    expect(loaded?.pendingMutation).toBeDefined();
+
+    if (!loaded) throw new Error("progress did not load");
+
+    await restorePendingMutantIfAny({
+      progress: loaded,
+      progressStore,
+      targetRepoDir,
+      runsDir
+    });
+
+    const restored = await readFile(absFilePath, "utf8");
+    const normalize = (s: string) => s.replace(/\r\n/g, "\n");
+    expect(normalize(restored)).toBe(normalize(original));
+
+    const after = await progressStore.load();
+    expect(after?.pendingMutation).toBeUndefined();
+  }, 60_000);
 });

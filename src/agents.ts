@@ -55,7 +55,7 @@ export function createBugDrillTools(context: BugDrillToolContext): BugDrillTools
         ? Math.min(Math.floor(rawMax), 200)
         : 50;
 
-      const items = await scanDirectoryForMutations(context.targetDir, maxItems);
+      const items = await scanDirectoryForMutations(context.targetDir, ["**/*.ts", "**/*.tsx"], maxItems);
       await context.onItemsDiscovered?.(items);
       return {
         targetDir: context.targetDir,
@@ -93,23 +93,31 @@ export function createBugDrillTools(context: BugDrillToolContext): BugDrillTools
     },
     execute: async (input) => {
       const record = input as Record<string, unknown>;
-      const status = record.status === "failed" ? "failed" : "completed";
+      const writerStatus = record.status === "failed" ? "failed" : "completed";
+      const nowIso = new Date().toISOString();
       const outcome: MutationOutcome = {
         itemId: String(record.itemId),
         filePath: String(record.filePath),
         line: typeof record.line === "number" ? record.line : 0,
-        status,
+  
+        // Writer only runs for SURVIVED mutants; the scout phase already decided
+        // this, but Writer doesn’t have that information here.
+        scoutStatus: "survived",
+        scoutSummary: "Survived during scout mutation test run.",
+        completedAt: nowIso,
+
+        writerStatus,
         summary: String(record.summary),
         suggestedTest: String(record.suggestedTest),
-        completedAt: new Date().toISOString()
+        writerCompletedAt: nowIso
       };
 
       await context.onOutcomeRecorded?.(outcome);
       return {
         saved: true,
         itemId: outcome.itemId,
-        status: outcome.status,
-        completedAt: outcome.completedAt
+        writerStatus: outcome.writerStatus ?? "completed",
+        completedAt: outcome.writerCompletedAt ?? outcome.completedAt
       };
     }
   });

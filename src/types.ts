@@ -17,27 +17,52 @@ export interface MutationWorkItem {
   readonly snippet: string;
 }
 
-export type MutationResultStatus = "completed" | "failed";
+export type ScoutOutcomeStatus = "killed" | "survived" | "timeout";
+export type WriterOutcomeStatus = "completed" | "failed";
 
 export interface MutationOutcome {
   readonly itemId: string;
   readonly filePath: string;
   readonly line: number;
-  readonly status: MutationResultStatus;
-  readonly summary: string;
-  readonly suggestedTest: string;
+
+  // Determined by the real mutation test run.
+  readonly scoutStatus: ScoutOutcomeStatus;
+  readonly scoutSummary: string;
   readonly completedAt: string;
+
+  // Determined by Writer (only called for SURVIVED mutants).
+  readonly writerStatus?: WriterOutcomeStatus;
+  readonly summary?: string;
+  readonly suggestedTest?: string;
+  readonly writerCompletedAt?: string;
 }
 
 export interface BugDrillProgress {
-  readonly version: 1;
+  readonly version: 2;
   readonly runId: string;
-  readonly targetDir: string;
+
+  readonly targetRepoDir: string;
+
+  // Scout phase (real mutation test execution)
   readonly scoutCompleted: boolean;
   readonly scoutCompletedAt?: string;
+
   readonly workItems: readonly MutationWorkItem[];
+
+  // Writer phase (only for SURVIVED mutants)
   readonly completedItemIds: readonly string[];
+
   readonly outcomes: readonly MutationOutcome[];
+
+  /** Crash-safety marker written before editing a file. Cleared after restore. */
+  readonly pendingMutation?: {
+    readonly marker: string;
+    readonly filePath: string; // relative path in the target repo
+    readonly itemId: string;
+    /** Backup filename stored under runsDir when git restore is not available. */
+    readonly backupFile?: string;
+  };
+
   readonly lastUpdatedAt: string;
   readonly finished: boolean;
 }
@@ -66,7 +91,40 @@ export interface SavedWorkflowCheckpoint {
 
 export interface BugDrillConfig {
   readonly modelSpec: string;
-  readonly targetDir: string;
+
+  readonly targetRepoDir: string;
+  readonly sourceGlobs: readonly string[];
+  readonly testCommand: string;
+  readonly testTimeoutSec: number;
+  readonly maxMutantsPerNight: number;
+
   readonly runsDir: string;
   readonly scheduleFile: string;
 }
+
+export type MutationResultStatus = "completed" | "failed";
+
+export interface BugDrillSummaryConfig {
+  readonly enabled: boolean;
+}
+
+export interface BugDrillTestRunResult {
+  readonly status: "killed" | "survived" | "timeout";
+  readonly completedAt: string;
+  readonly details?: string;
+}
+
+export type BugDrillWriterInput = {
+  readonly itemId: string;
+  readonly filePath: string;
+  readonly line: number;
+  readonly column: number;
+  readonly kind: MutationKind;
+  readonly original: string;
+  readonly mutated: string;
+  readonly snippet: string;
+};
+
+export type BugDrillScoutInput = BugDrillWriterInput;
+
+export type ProgressFileMarker = string;

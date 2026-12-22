@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,7 +25,7 @@ describe("ProgressStore", () => {
     expect(await store.load()).toBeUndefined();
 
     const initial = createInitialProgress("run-1", "/repo");
-    const afterScout = await store.recordScoutResult(initial, [
+    const afterScan = await store.setWorkItems(initial, [
       {
         id: "mut-1",
         filePath: "a.ts",
@@ -48,37 +48,49 @@ describe("ProgressStore", () => {
       }
     ]);
 
-    expect(afterScout.scoutCompleted).toBe(true);
-    expect(afterScout.finished).toBe(false);
-
-    const afterFirst = await store.recordWriterOutcome(afterScout, {
+    // Scout records
+    const afterScout1 = await store.recordScoutOutcome(afterScan, {
       itemId: "mut-1",
       filePath: "a.ts",
       line: 2,
-      status: "completed",
-      summary: "Check equality boundary",
-      suggestedTest: "expect(fn(1, 1)).toBe(true)",
+      scoutStatus: "survived",
+      scoutSummary: "Tests passed.",
       completedAt: new Date().toISOString()
     });
 
-    expect(afterFirst.completedItemIds).toEqual(["mut-1"]);
-    expect(afterFirst.finished).toBe(false);
-
-    const reloaded = await store.load();
-    expect(reloaded?.completedItemIds).toEqual(["mut-1"]);
-
-    const afterSecond = await store.recordWriterOutcome(afterFirst, {
+    const afterScout2 = await store.recordScoutOutcome(afterScout1, {
       itemId: "mut-2",
       filePath: "a.ts",
       line: 5,
-      status: "completed",
-      summary: "Assert false branch",
-      suggestedTest: "expect(fn(1, 2)).toBe(false)",
+      scoutStatus: "killed",
+      scoutSummary: "Tests failed.",
       completedAt: new Date().toISOString()
     });
 
-    expect(afterSecond.finished).toBe(true);
-    expect(afterSecond.outcomes).toHaveLength(2);
+    const afterScoutDone = await store.markScoutCompleted(afterScout2);
+    expect(afterScoutDone.scoutCompleted).toBe(true);
+
+    // Writer only runs for SURVIVED mutants
+    const item1 = afterScoutDone.workItems.find((w) => w.id === "mut-1");
+    expect(item1).toBeDefined();
+
+    const afterWriter = await store.recordWriterOutcome(afterScoutDone, item1!, {
+      writerStatus: "completed",
+      summary: "Writer regression plan",
+      suggestedTest: "expect(fn(1, 1)).toBe(true)"
+    });
+
+    expect(afterWriter.completedItemIds).toEqual(["mut-1"]);
+    expect(afterWriter.finished).toBe(true);
+
+    const reloaded = await store.load();
+    expect(reloaded?.completedItemIds).toEqual(["mut-1"]);
+    expect(reloaded?.outcomes).toHaveLength(2);
+
+    const outcome1 = reloaded?.outcomes.find((o) => o.itemId === "mut-1");
+    expect(outcome1?.scoutStatus).toBe("survived");
+    expect(outcome1?.writerStatus).toBe("completed");
+    expect(outcome1?.suggestedTest).toContain("expect(fn");
   });
 });
 
@@ -92,7 +104,7 @@ describe("RunLogger", () => {
     });
     await logger.flush();
 
-    const content = await readFile(logger.logFilePath, "utf8");
+    const content = await import("node:fs/promises").then((m) => m.readFile(logger.logFilePath, "utf8"));
     const lines = content.trim().split("\n");
     expect(lines).toHaveLength(1);
 

@@ -57,7 +57,11 @@ async function runCli(argv: readonly string[]): Promise<void> {
   const scoutOnly = command === "scout";
   const summary = await runBugDrill({
     provider,
-    targetDir: config.targetDir,
+    targetRepoDir: config.targetRepoDir,
+    sourceGlobs: config.sourceGlobs,
+    testCommand: config.testCommand,
+    testTimeoutSec: config.testTimeoutSec,
+    maxMutantsPerNight: config.maxMutantsPerNight,
     runsDir: config.runsDir,
     scoutOnly,
     resume: !argv.includes("--fresh")

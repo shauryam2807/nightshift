@@ -2,12 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { resolveSafePath } from "./security.js";
-import type {
-  BugDrillProgress,
-  MutationOutcome,
-  MutationWorkItem,
-  SavedWorkflowCheckpoint
-} from "./types.js";
+import type { BugDrillProgress, MutationOutcome, MutationWorkItem, SavedWorkflowCheckpoint, ScoutOutcomeStatus } from "./types.js";
 
 /**
  * Crash-safe JSON write using a same-directory temp file followed by atomic rename.
@@ -36,11 +31,11 @@ async function readJsonIfExists<T>(filePath: string): Promise<T | undefined> {
   }
 }
 
-export function createInitialProgress(runId: string, targetDir: string): BugDrillProgress {
+export function createInitialProgress(runId: string, targetRepoDir: string): BugDrillProgress {
   return {
-    version: 1,
+    version: 2,
     runId,
-    targetDir,
+    targetRepoDir,
     scoutCompleted: false,
     workItems: [],
     completedItemIds: [],
@@ -48,6 +43,19 @@ export function createInitialProgress(runId: string, targetDir: string): BugDril
     lastUpdatedAt: new Date().toISOString(),
     finished: false
   };
+}
+
+function computeFinished(progress: BugDrillProgress): boolean {
+  if (!progress.scoutCompleted) return false;
+
+  const outcomesById = new Map<string, MutationOutcome>();
+  for (const o of progress.outcomes) outcomesById.set(o.itemId, o);
+
+  const survivedIds = progress.workItems
+    .filter((w) => outcomesById.get(w.id)?.scoutStatus === "survived")
+    .map((w) => w.id);
+
+  return survivedIds.every((id) => progress.completedItemIds.includes(id));
 }
 
 export class ProgressStore {
@@ -59,53 +67,114 @@ export class ProgressStore {
 
   async load(): Promise<BugDrillProgress | undefined> {
     const loaded = await readJsonIfExists<BugDrillProgress>(this.filePath);
-    if (loaded === undefined) {
-      return undefined;
-    }
-    if (loaded.version !== 1 || !Array.isArray(loaded.workItems) || !Array.isArray(loaded.completedItemIds)) {
+    if (loaded === undefined) return undefined;
+
+    if (
+      loaded.version !== 2 ||
+      typeof loaded.runId !== "string" ||
+      !Array.isArray(loaded.workItems) ||
+      !Array.isArray(loaded.completedItemIds) ||
+      !Array.isArray(loaded.outcomes)
+    ) {
       throw new Error(`Invalid BugDrill progress format in ${this.filePath}`);
     }
+
     return loaded;
   }
 
   async save(progress: BugDrillProgress): Promise<BugDrillProgress> {
     const updated: BugDrillProgress = {
       ...progress,
+      finished: computeFinished(progress),
       lastUpdatedAt: new Date().toISOString()
     };
+
     await writeJsonAtomic(this.filePath, updated);
     return updated;
   }
 
-  async recordScoutResult(
-    progress: BugDrillProgress,
-    workItems: readonly MutationWorkItem[]
-  ): Promise<BugDrillProgress> {
+  async setWorkItems(progress: BugDrillProgress, workItems: readonly MutationWorkItem[]): Promise<BugDrillProgress> {
+    return this.save({
+      ...progress,
+      scoutCompleted: false,
+      workItems: [...workItems],
+      completedItemIds: progress.completedItemIds,
+      outcomes: progress.outcomes
+    });
+  }
+
+  async markScoutCompleted(progress: BugDrillProgress): Promise<BugDrillProgress> {
     return this.save({
       ...progress,
       scoutCompleted: true,
-      scoutCompletedAt: new Date().toISOString(),
-      workItems: [...workItems],
-      finished: workItems.length === 0
+      scoutCompletedAt: new Date().toISOString()
+    });
+  }
+
+  async setPendingMutation(
+    progress: BugDrillProgress,
+    pending:
+      | {
+          readonly marker: string;
+          readonly filePath: string;
+          readonly itemId: string;
+          readonly backupFile?: string;
+        }
+      | undefined
+  ): Promise<BugDrillProgress> {
+    if (pending === undefined) {
+      const { pendingMutation: _ignored, ...rest } = progress;
+      return this.save(rest);
+    }
+
+    return this.save({ ...progress, pendingMutation: pending });
+  }
+
+  async recordScoutOutcome(progress: BugDrillProgress, outcome: MutationOutcome): Promise<BugDrillProgress> {
+    const existing = progress.outcomes.filter((entry) => entry.itemId !== outcome.itemId);
+    const nextOutcomes = [...existing, outcome];
+
+    return this.save({
+      ...progress,
+      outcomes: nextOutcomes
     });
   }
 
   async recordWriterOutcome(
     progress: BugDrillProgress,
-    outcome: MutationOutcome
+    item: MutationWorkItem,
+    writer: {
+      readonly writerStatus: "completed" | "failed";
+      readonly summary: string;
+      readonly suggestedTest: string;
+    }
   ): Promise<BugDrillProgress> {
     const completedSet = new Set(progress.completedItemIds);
-    completedSet.add(outcome.itemId);
+    completedSet.add(item.id);
 
-    const existingOutcomes = progress.outcomes.filter((entry) => entry.itemId !== outcome.itemId);
-    const nextOutcomes = [...existingOutcomes, outcome];
-    const remainingCount = progress.workItems.filter((item) => !completedSet.has(item.id)).length;
+    const existingOutcome = progress.outcomes.find((o) => o.itemId === item.id);
+    const nowIso = new Date().toISOString();
+
+    const updatedOutcome: MutationOutcome = {
+      itemId: item.id,
+      filePath: item.filePath,
+      line: item.line,
+      scoutStatus: existingOutcome?.scoutStatus ?? "survived",
+      scoutSummary: existingOutcome?.scoutSummary ?? "Survived during scout mutation test run.",
+      completedAt: existingOutcome?.completedAt ?? nowIso,
+      writerStatus: writer.writerStatus,
+      summary: writer.summary,
+      suggestedTest: writer.suggestedTest,
+      writerCompletedAt: nowIso
+    };
+
+    const remaining = progress.outcomes.filter((o) => o.itemId !== item.id);
+    const nextOutcomes = [...remaining, updatedOutcome];
 
     return this.save({
       ...progress,
       completedItemIds: [...completedSet],
-      outcomes: nextOutcomes,
-      finished: remainingCount === 0
+      outcomes: nextOutcomes
     });
   }
 }
@@ -124,4 +193,9 @@ export class CheckpointStore {
   async save(record: SavedWorkflowCheckpoint): Promise<void> {
     await writeJsonAtomic(this.filePath, record);
   }
+}
+
+// Utility for callers that want to filter outcomes.
+export function isScoutStatus(outcome: MutationOutcome, status: ScoutOutcomeStatus): boolean {
+  return outcome.scoutStatus === status;
 }
