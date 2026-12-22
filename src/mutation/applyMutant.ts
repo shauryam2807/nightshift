@@ -246,6 +246,74 @@ function killProcessTree(child: ReturnType<typeof spawn>, isWindows: boolean): v
   }
 }
 
+function parseCommandLine(command: string): { file: string; args: string[] } {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    throw new Error("testCommand must be non-empty");
+  }
+
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        // Minimal backslash escaping inside quotes.
+        const next = trimmed.charAt(i + 1);
+        current += next;
+        i++;
+        continue;
+      }
+
+      current += ch;
+      continue;
+    }
+
+    // Not in quotes.
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < trimmed.length) {
+      // Minimal backslash escaping outside quotes.
+      const next = trimmed.charAt(i + 1);
+      current += next;
+      i++;
+      continue;
+    }
+
+    current += ch;
+  }
+
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+
+  const fileToken = tokens[0];
+  const args = tokens.slice(1);
+  if (fileToken === undefined) {
+    throw new Error("testCommand could not be parsed into an executable");
+  }
+
+  return { file: fileToken, args };
+}
+
 async function runCommandWithTimeout(
   command: string,
   timeoutMs: number,
@@ -253,8 +321,10 @@ async function runCommandWithTimeout(
 ): Promise<{ timedOut: boolean; exitCode: number | null; stdout: string; stderr: string }> {
   const isWindows = process.platform === "win32";
 
+  const { file, args } = parseCommandLine(command);
+
   return await new Promise((resolve) => {
-    const child = spawn(command, { shell: true, cwd, detached: !isWindows });
+    const child = spawn(file, args, { cwd, detached: !isWindows, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
