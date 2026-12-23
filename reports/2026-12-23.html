@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BugDrill morning report: 23 Dec 2026</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#14181f;--mute:#5b6472;--line:#e2e6ec;--ok:#157347;--bad:#b42318;--warn:#9a6700;--blue:#0a66c2}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--card:#171c23;--ink:#e8ecf1;--mute:#9aa4b2;--line:#27303a;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--blue:#60a5fa}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,Segoe UI,Roboto,sans-serif}
+main{max-width:720px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:1.55rem;margin:.2rem 0 .3rem}h2{font-size:1.1rem;margin:1.8rem 0 .6rem}
+.sub{color:var(--mute);font-size:.92rem}
+.top{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--warn);border-radius:10px;padding:14px 16px;margin:16px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.n{font-size:1.9rem;font-weight:700;line-height:1.1}.l{color:var(--mute);font-size:.85rem}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.bar{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:8px 0 4px;background:var(--line)}
+.bar i{display:block}.k{background:var(--ok)}.s{background:var(--bad)}
+ol,ul{padding-left:1.2rem}li{margin:.35rem 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px 16px 8px;margin:10px 0}
+.card.wrong{border-left:5px solid var(--bad)}.card.next{border-left:5px solid var(--blue)}
+code{background:var(--line);padding:1px 5px;border-radius:4px;font-size:.88em}
+a{color:var(--blue)}footer{margin-top:2rem;color:var(--mute);font-size:.88rem}
+</style></head><body><main>
+<div class="sub">BugDrill · Night Shift hackathon · 21:36 to 22:53 IST</div>
+<h1>Morning report: 23 Dec 2026</h1>
+<div class="top"><b>unjs/scule's tests caught 26 of 26 fake bugs in its runtime code.</b>
+Tirion wrote <b class="bad">zero</b> new tests overnight. The hand-off ran, but nothing came back.
+<div class="sub" style="margin-top:6px">About 55 minutes of work, not 6 hours, and I was at the keyboard. This was not an unattended night.</div></div>
+
+<div class="grid">
+<div class="c"><div class="n">75</div><div class="l">mutant test runs</div></div>
+<div class="c"><div class="n ok">59</div><div class="l">killed (tests caught it)</div></div>
+<div class="c"><div class="n bad">16</div><div class="l">survived (tests missed it)</div></div>
+<div class="c"><div class="n warn">15 → 0</div><div class="l">Tirion hand-offs → new tests</div></div>
+<div class="c"><div class="n ok">Passed</div><div class="l">SonarQube gate on main</div></div>
+<div class="c"><div class="n">$0.00</div><div class="l">Tirion cost (free Copilot quota)</div></div>
+</div>
+<div class="bar" title="59 killed, 16 survived"><i class="k" style="width:78.7%"></i><i class="s" style="width:21.3%"></i></div>
+<div class="sub">79% of fake bugs caught overall. All 15 misses on scule are type-level code that runtime tests cannot catch.</div>
+
+<h2>What happened</h2>
+<ol>
+<li><b>21:36 · scule, run 1.</b> 41 mutants: 26 killed, 15 survived. 13 survivors were handed to Tirion. I stopped it at 22:16 with 3 items left.</li>
+<li><b>22:16 · scule, run 2.</b> Runtime code only: 26 mutants in 1.5 minutes, <b>26 killed, 0 survived</b>. Nothing for Tirion to fix.</li>
+<li><b>22:34 · sample-lib</b> (deliberately weak tests). 8 mutants: 7 killed, 1 survived. I killed the process mid-run and restarted it. It logged <code>scout.skipped</code> and <code>writer.item.skipped</code>, so it <b class="ok">resumed without redoing finished work</b>. The pull-the-plug test passed.</li>
+</ol>
+
+<h2>What went wrong</h2>
+<div class="card wrong"><ul>
+<li><b>No test came out of Tirion.</b> 13 of 15 hand-offs logged "Writer did not record Tirion output". Most sessions show as cancelled, because run 1 used the default 2-minute limit. One session ended cleanly, yet no test file exists. Root cause not confirmed: a timeout, or the Writer model never called the tool that records the result.</li>
+<li><b>A failed item is marked completed</b>, so it is never retried. A real bug.</li>
+<li><b>The first 20 minutes did nothing.</b> <code>npm run run:once</code> starts an exports-only file. The real command is <code>node dist/cli.js run</code>.</li>
+<li><b>Noise from type-level mutants.</b> Survivors in <code>types.ts</code> can never be killed by a runtime test.</li>
+<li><b>Not built:</b> the prover, PRs gated by SonarQube, the supervisor with chaos kills, Omega memory, and an agent-written report. This report was written from the logs after the run.</li>
+</ul></div>
+
+<h2>What works today</h2>
+<div class="card"><ul>
+<li>Real mutation testing with the TypeScript compiler API: baseline run, one mutant at a time, KILLED / SURVIVED / TIMEOUT / ERROR.</li>
+<li>Crash safety: backup before every edit, a marker file, automatic restore on restart, progress saved after every step.</li>
+<li>Tirion headless is wired in as the Writer's hands. It starts, but its result is not reliably captured yet.</li>
+<li>CI on every push: typecheck, tests with coverage, SonarQube Cloud scan.</li>
+</ul></div>
+
+<h2>Needs a human next</h2>
+<div class="card next"><ol>
+<li>Raise the Tirion limit (set to 600s) and find out why a clean finish records nothing.</li>
+<li>Stop marking failed items as completed.</li>
+<li>Skip type-level mutants.</li>
+<li>Build the prover, then let PRs through only when SonarQube passes.</li>
+<li>Do a real 6-hour run with nobody at the keyboard.</li>
+</ol></div>
+
+<footer>Numbers come from the run logs in <code>run-logs/</code>. Repo: <a href="https://github.com/shauryam2807/nightshift">github.com/shauryam2807/nightshift</a></footer>
+</main></body></html>
