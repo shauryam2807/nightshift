@@ -1,19 +1,32 @@
 # BugDrill
 
-Overnight mutation testing powered by two cooperating agents built on **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`).
+Plant tiny fake bugs with mutation testing, measure which ones your tests miss, and hand each surviving gap to **Tirion** to write a regression test.
 
-- **Agent 1 (`scout`)**: Scans the target directory and lists deterministic mutation testing work items.
-- **Agent 2 (`writer`)**: Processes one work item at a time and records its test summary and suggested Vitest assertion.
-- **Crash-safe persistence**: Progress is written atomically after every single step to `runs/progress.json`, and Omega workflow checkpoints are saved synchronously (`durability: "sync"`) to `runs/workflow-checkpoint.json`. Restarting resumes from the last saved step and never redoes finished work.
-- **Timestamped step log**: Every step, checkpoint, skipped item, and error is appended as ISO-8601 JSON Lines in `runs/bugdrill-<runId>.log.jsonl` with automatic secret redaction.
-- **Nightly scheduling**: Backed by SQLite (`runs/nightly.sqlite`) using Omega's `SqliteDurableRunStore`, `DurableRunController`, `DurableRunDueTaskScheduler`, `DurableRunWorker`, and `runDueOmegaDurableTaskSchedules` so repeated ticks never queue the same epoch twice.
+## What BugDrill does
 
-## Requirements
+1. **Scout**: scans a target repo and deterministically generates small source mutations.
+2. **Mutation test run**: applies each mutant and runs the configured test command.
+3. **Writer (Tirion)**: for every **SURVIVED** mutant, writes a prompt under `runs/tasks/<mutantId>.md`, runs headless **Tirion**, and persists the generated regression test path and Tirion metadata.
+4. **Crash-safe resume**: progress is persisted after each step so a restarted run continues where it left off.
 
-- Node.js `>= 22.18.0` (ESM, `"type": "module"`)
-- npm
+## Architecture
 
-## Setup
+- **Omega Scout + Writer agents** (built on `@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`)
+- **Tirion headless client** (`src/tools/tirion.ts`) to generate one new test file per surviving mutant
+- **Crash-safe progress** in `runs/progress.json` (atomically written after each step)
+- **Workflow checkpoints** using Omega durability (`durability: "sync"`)
+- **JSONL step logs** via `RunLogger` into `runs/bugdrill-<runId>.log.jsonl`
+
+## SonarQube Cloud (quality gate on main)
+
+The GitHub Actions CI workflow runs tests and then triggers a SonarQube Cloud scan:
+
+- CI workflow file: `.github/workflows/ci.yml`
+- Sonar scanning happens in the **“SonarQube Cloud scan”** step.
+
+Whether this **blocks merges on `main`** depends on how your SonarQube Cloud quality gate is wired into GitHub branch/PR checks.
+
+## Quick start
 
 1. Install dependencies:
 
@@ -21,74 +34,77 @@ Overnight mutation testing powered by two cooperating agents built on **Omega** 
    npm install
    ```
 
-2. Copy `.env.example` to `.env` and fill in the API key matching your configured `OMEGA_MODEL`:
+2. Configure environment variables:
 
    ```bash
    cp .env.example .env
    ```
 
-   Environment variables:
-   - `OMEGA_MODEL`: Model identifier in `provider:model` format (default: `openai:gpt-4o-mini`).
-   - `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`: Provider API key (never committed).
-   - `BUGDRILL_TARGET_REPO_DIR`: Target repository directory scanned by Scout (default: `./examples/sample-lib`).
-   - `BUGDRILL_RUNS_DIR`: Directory for progress state, checkpoints, SQLite queue, and logs (default: `./runs`, gitignored).
-   - `BUGDRILL_SCHEDULE_FILE`: Path to schedule JSON (default: `./nightly.schedule.json`).
+   Set:
+   - `OMEGA_MODEL` (provider/model identifier)
+   - One of `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`
 
-3. Build and test:
+   Optional:
+   - `BUGDRILL_TARGET_DIR`
+   - `BUGDRILL_RUNS_DIR`
+   - `BUGDRILL_SCHEDULE_FILE`
+   - Tirion overrides:
+     - `BUGDRILL_TIRION_PROVIDER` (default: `github_copilot`)
+     - `BUGDRILL_TIRION_MODEL` (default: `gpt-5.4-nano`)
+     - `BUGDRILL_TIRION_BIN` (Tirion executable; default: `tirion`)
+
+3. Typecheck + test:
 
    ```bash
    npm run typecheck
-   npm run build
-   npm test
+   npm run test
    ```
 
-## Usage
+4. Build + run the overnight workflow:
 
-Run the full Scout -> Writer workflow (resuming automatically from `runs/progress.json` if present):
+   ```bash
+   npm run build
+   npm run run:once
+   ```
 
-```bash
-npm run run:once
-```
+## Crash/resume design (and its test)
 
-Check saved progress:
+BugDrill maintains a persistent `progress.json` and uses a `pendingMutation` marker:
 
-```bash
-node dist/cli.js status
-```
+- Before editing a file, it writes a crash-safety marker into `progress.json`.
+- On startup, it calls `restorePendingMutantIfAny(...)` to undo any partially-applied mutation and then clears the marker.
+- Writer work is tracked via `completedItemIds` and per-mutant outcomes, so a restart skips finished writer items.
 
-Run only Scout:
+Tests covering this behavior:
 
-```bash
-npm run run:scout
-```
+- **Restore correctness after a simulated crash**: `tests/workflow.test.ts` ("restores files after a simulated crash between apply and restore")
+- **Writer crash-resume without redoing finished work**: `tests/workflow.test.ts` ("crash-resumes after the first Writer item without redoing finished work")
 
-Start fresh (ignoring saved progress):
+## Status
 
-```bash
-node dist/cli.js run --fresh
-```
+**Works today**
 
-Run one idempotent nightly scheduler tick:
+- Mutation scanning and mutation test execution (Scout)
+- Writer handling of **SURVIVED** mutants by delegating to headless **Tirion**
+- Crash-safe resume based on persisted `progress.json`
+- JSONL step logging (`runs/bugdrill-<runId>.log.jsonl`)
+- CI SonarQube Cloud scanning after tests
 
-```bash
-npm run run:tick
-```
+**Planned**
 
-## Project Rules
+- Prover: validate generated tests before accepting them
+- Enforce SonarQube quality gate results for PRs (so PR checks can reliably block bad changes)
+- Supervisor / chaos: improve long-run operational robustness
+- Morning report: consolidate run health + results for the day
 
-See `AGENTS.md`:
+## Built with Tirion
 
-- Only install `@future-agi/omega-core`, `@future-agi/omega-sdk`, and `@future-agi/omega-memory` from npm. Never install anything from the `@omega` scope.
-- Reference `github.com/future-agi/omega`, especially `examples/cookbook/39-crash-safe-workflow` and `examples/cookbook/41-nightly-scheduled-agent`.
-- Never commit secrets; load keys from environment variables.
-
-## SonarQube
-
-`sonar-project.properties` is configured for `src/` and `tests/` with strict TypeScript checking enabled in `tsconfig.json`.
-
-## Built with
-
-Tirion wrote the code for this project.
+- **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`)
+- **Tirion** (headless generation for each surviving mutant)
+- **SonarQube Cloud** (CI scan)
+- **GitHub Actions** (CI workflow + SonarQube scan)
+- **Vitest** (test execution + unit tests)
+- **Claude** (planning and review)
 
 ## License
 
