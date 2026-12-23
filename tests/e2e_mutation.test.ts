@@ -51,8 +51,49 @@ describe("end-to-end runBugDrill", () => {
       targetRepoDir
     )} --config ${JSON.stringify(vitestConfig)}`;
 
+    // Fake Tirion for deterministic Writer behavior.
+    const fakeTirionDir = await makeTempDir("bugdrill-fake-tirion-e2e-");
+    const fakeBinPath = path.join(fakeTirionDir, "fake-tirion.mjs");
+    const prevTirionBin = process.env.BUGDRILL_TIRION_BIN;
+
+    await (async () => {
+      const script = [
+        "import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';",
+        "import path from 'node:path';",
+        "function getArgValue(flag) {",
+        "  const idx = process.argv.indexOf(flag);",
+        "  if (idx === -1) return undefined;",
+        "  return process.argv[idx + 1];",
+        "}",
+        "const promptArg = getArgValue('--prompt');",
+        "const promptPath = promptArg && promptArg.startsWith('@') ? promptArg.slice(1) : undefined;",
+        "if (!promptPath) { process.stderr.write('missing --prompt'); process.exit(1); }",
+        "const mutantId = path.basename(promptPath, '.md');",
+        "const newTestFilePath = `tests/generated/${mutantId}.test.ts`;",
+        "const absOut = path.join(process.cwd(), newTestFilePath);",
+        "mkdirSync(path.dirname(absOut), { recursive: true });",
+        "const test = [",
+        "  \"import { describe, it, expect } from 'vitest';\\n\",",
+        "  \"describe('BugDrill generated regression test', () => {\\n\",",
+        "  \"  it('dummy', () => { expect(true).toBe(true); });\\n\",",
+        "  \"});\\n\"",
+        "].join('');",
+        "writeFileSync(absOut, test, 'utf8');",
+        "const result = {",
+        "  final_text: JSON.stringify({ newTestFilePath }),",
+        "  outcome: 'succeeded',",
+        "  session_id: `sess-fake-${mutantId}` ,",
+        "  usage: { cost: 0.123 }",
+        "};",
+        "process.stdout.write(JSON.stringify(result));",
+        "process.exit(0);"
+      ].join('\n');
+      await (await import('node:fs/promises')).writeFile(fakeBinPath, script, 'utf8');
+    })();
+    process.env.BUGDRILL_TIRION_BIN = fakeBinPath;
+
     // Scripted Writer: whenever it sees itemId/filePath/line in the prompt,
-    // call record_mutation_result once. After tool output, return "done".
+    // call run_tirion_for_mutant once. After tool output, return "done".
     const provider = functionModel(
       {
         id: "scripted:writer",
@@ -70,24 +111,33 @@ describe("end-to-end runBugDrill", () => {
             return line ? line.slice(prefix.length).trim() : "";
           }
 
-          if (!hasToolOutput && promptText.includes("call record_mutation_result")) {
+          if (!hasToolOutput && promptText.includes("call run_tirion_for_mutant")) {
             const itemId = parsePromptField(promptText, "itemId");
             const filePath = parsePromptField(promptText, "filePath");
             const lineStr = parsePromptField(promptText, "line");
+            const columnStr = parsePromptField(promptText, "column");
+            const kind = parsePromptField(promptText, "kind");
+            const original = parsePromptField(promptText, "original");
+            const mutated = parsePromptField(promptText, "mutated");
+            const snippet = parsePromptField(promptText, "snippet");
+
             const line = Number.parseInt(lineStr, 10) || 1;
+            const column = Number.parseInt(columnStr, 10) || 1;
 
             return {
               toolCalls: [
                 {
-                  id: `tool:record:${call}`,
-                  name: "record_mutation_result",
+                  id: `tool:tirion:${call}`,
+                  name: "run_tirion_for_mutant",
                   arguments: {
                     itemId,
                     filePath,
                     line,
-                    status: "completed",
-                    summary: "Writer recorded regression plan.",
-                    suggestedTest: "expect(true).toBe(true)"
+                    column,
+                    kind,
+                    original,
+                    mutated,
+                    snippet
                   }
                 }
               ]
@@ -122,5 +172,9 @@ describe("end-to-end runBugDrill", () => {
     const store = new ProgressStore(runsDir);
     const reloaded = await store.load();
     expect(reloaded?.completedItemIds.length).toBeGreaterThan(0);
+
+    // Cleanup fake Tirion env.
+    if (prevTirionBin === undefined) delete process.env.BUGDRILL_TIRION_BIN;
+    else process.env.BUGDRILL_TIRION_BIN = prevTirionBin;
   }, 180_000);
 });

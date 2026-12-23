@@ -147,6 +147,11 @@ export class ProgressStore {
       readonly writerStatus: "completed" | "failed";
       readonly summary: string;
       readonly suggestedTest: string;
+
+      // Optional Tirion generation metadata.
+      readonly tirionSessionId?: string;
+      readonly tirionCost?: number;
+      readonly generatedTestFilePath?: string;
     }
   ): Promise<BugDrillProgress> {
     const completedSet = new Set(progress.completedItemIds);
@@ -154,6 +159,11 @@ export class ProgressStore {
 
     const existingOutcome = progress.outcomes.find((o) => o.itemId === item.id);
     const nowIso = new Date().toISOString();
+
+    const resolvedTirionSessionId = writer.tirionSessionId ?? existingOutcome?.tirionSessionId;
+    const resolvedTirionCost = writer.tirionCost ?? existingOutcome?.tirionCost;
+    const resolvedGeneratedTestFilePath =
+      writer.generatedTestFilePath ?? existingOutcome?.generatedTestFilePath;
 
     const updatedOutcome: MutationOutcome = {
       itemId: item.id,
@@ -165,7 +175,12 @@ export class ProgressStore {
       writerStatus: writer.writerStatus,
       summary: writer.summary,
       suggestedTest: writer.suggestedTest,
-      writerCompletedAt: nowIso
+      writerCompletedAt: nowIso,
+      ...(resolvedTirionSessionId !== undefined ? { tirionSessionId: resolvedTirionSessionId } : {}),
+      ...(resolvedTirionCost !== undefined ? { tirionCost: resolvedTirionCost } : {}),
+      ...(resolvedGeneratedTestFilePath !== undefined
+        ? { generatedTestFilePath: resolvedGeneratedTestFilePath }
+        : {})
     };
 
     const remaining = progress.outcomes.filter((o) => o.itemId !== item.id);

@@ -58,7 +58,7 @@ async function resolveStartingProgress(
 
 function formatWriterPrompt(item: MutationWorkItem): string {
   return [
-    "Handle this single mutation testing work item and call record_mutation_result:",
+    "Handle this single mutation testing work item and call run_tirion_for_mutant:",
     `itemId: ${item.id}`,
     `filePath: ${item.filePath}`,
     `line: ${item.line}`,
@@ -184,6 +184,7 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
 
   const tools = createBugDrillTools({
     targetDir: options.targetRepoDir,
+    runsDir: options.runsDir,
     onOutcomeRecorded: async (writerMutationOutcome: MutationOutcome) => {
       // Writer tool result: update writer fields for the corresponding work item.
       const item = progress.workItems.find((w) => w.id === writerMutationOutcome.itemId);
@@ -194,13 +195,19 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
       progress = await progressStore.recordWriterOutcome(progress, item, {
         writerStatus: writerMutationOutcome.writerStatus ?? "completed",
         summary: writerMutationOutcome.summary ?? "",
-        suggestedTest: writerMutationOutcome.suggestedTest ?? ""
+        suggestedTest: writerMutationOutcome.suggestedTest ?? "",
+        ...(writerMutationOutcome.tirionSessionId !== undefined ? { tirionSessionId: writerMutationOutcome.tirionSessionId } : {}),
+        ...(writerMutationOutcome.tirionCost !== undefined ? { tirionCost: writerMutationOutcome.tirionCost } : {}),
+        ...(writerMutationOutcome.generatedTestFilePath !== undefined
+          ? { generatedTestFilePath: writerMutationOutcome.generatedTestFilePath }
+          : {})
       });
 
-      await logger.log("writer", "tool.record_mutation_result", `Saved Writer output for ${writerMutationOutcome.itemId}.`, {
+      await logger.log("writer", "tool.run_tirion_for_mutant", `Saved Tirion-backed Writer output for ${writerMutationOutcome.itemId}.`, {
         data: {
           itemId: writerMutationOutcome.itemId,
-          writerStatus: writerMutationOutcome.writerStatus ?? "completed"
+          writerStatus: writerMutationOutcome.writerStatus ?? "completed",
+          generatedTestFilePath: writerMutationOutcome.generatedTestFilePath
         }
       });
     }
@@ -368,11 +375,16 @@ export async function runBugDrill(options: RunBugDrillOptions): Promise<RunBugDr
 
     // If the writer tool wasn’t called for some reason, persist a minimal writer outcome.
     if (!progress.outcomes.find((o) => o.itemId === item.id && o.writerStatus !== undefined)) {
-      const suggestedTest = typeof writerResult.output === "string" ? writerResult.output : JSON.stringify(writerResult.output);
+      // For survived mutants, we require Writer to delegate to Tirion and record its metadata.
+      // If the workflow completed without calling the Tirion-backed tool, mark this item failed.
       progress = await progressStore.recordWriterOutcome(progress, item, {
-        writerStatus: "completed",
-        summary: `Writer completed item ${item.id}`,
-        suggestedTest
+        writerStatus: "failed",
+        summary: `Writer completed workflow without recording Tirion output for item ${item.id}`,
+        suggestedTest: ""
+      });
+      await logger.log("writer", "writer.item.failed", `Writer did not record Tirion output for ${item.id}.`, {
+        level: "error",
+        data: { itemId: item.id }
       });
     }
 

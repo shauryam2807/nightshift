@@ -42,6 +42,11 @@ export interface MutationOutcome {
   readonly summary?: string;
   readonly suggestedTest?: string;
   readonly writerCompletedAt?: string;
+
+  // Determined by Tirion (Writer delegates work to headless Tirion).
+  readonly tirionSessionId?: string;
+  readonly tirionCost?: number;
+  readonly generatedTestFilePath?: string;
 }
 
 export interface BugDrillProgress {

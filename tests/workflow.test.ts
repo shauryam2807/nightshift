@@ -390,6 +390,100 @@ describe("real mutation testing", () => {
     const survivedWorkItems = scanItems.slice(0, 3);
     expect(survivedWorkItems.length).toBe(3);
 
+    // Fake Tirion: reads runs/tasks/<mutantId>.md, writes exactly one new Vitest test file, and
+    // returns final_text JSON containing {"newTestFilePath": ...}.
+    const fakeTirionDir = await makeTempDir("bugdrill-fake-tirion-crash-resume-");
+    const fakeBinPath = path.join(fakeTirionDir, "fake-tirion.mjs");
+    await writeFile(
+      fakeBinPath,
+      `import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import path from 'node:path';
+
+function getArgValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx === -1) return undefined;
+  return process.argv[idx + 1];
+}
+
+const promptArg = getArgValue('--prompt');
+const promptPath = promptArg && promptArg.startsWith('@') ? promptArg.slice(1) : undefined;
+
+if (!promptPath) {
+  process.stderr.write('missing --prompt');
+  process.exit(1);
+}
+
+const mutantId = path.basename(promptPath, '.md');
+
+const failId = process.env.FAKE_TIRION_FAIL_ITEM_ID;
+if (failId && failId === mutantId) {
+  process.stderr.write('forced failure');
+  process.exit(1);
+}
+
+const promptText = readFileSync(promptPath, 'utf8');
+
+function match1(re) {
+  const m = promptText.match(re);
+  if (!m) return '';
+  return m[1];
+}
+
+const filePath = match1(/file:\\s*([^\\n]+)/);
+const lineStr = match1(/line:\\s*(\\d+)/);
+const line = Number.parseInt(lineStr, 10) || 1;
+
+const original = match1(/Original code:[\\s\\S]*?\`\`\`([\\s\\S]*?)\`\`\`/);
+const mutated = match1(/Mutated code:[\\s\\S]*?\`\`\`([\\s\\S]*?)\`\`\`/);
+
+const newTestFilePath = "tests/generated/" + mutantId + ".test.ts";
+
+const repoRoot = process.cwd();
+const absOut = path.join(repoRoot, newTestFilePath);
+mkdirSync(path.dirname(absOut), { recursive: true });
+
+const originalEsc = JSON.stringify(original.trim());
+const mutatedEsc = JSON.stringify(mutated.trim());
+
+const test = [
+  "import { describe, it, expect } from 'vitest';",
+  "import { readFileSync } from 'node:fs';",
+  "import path from 'node:path';",
+  "import { fileURLToPath } from 'node:url';",
+  "",
+  "describe('BugDrill generated regression test', () => {",
+  "  it('guards the mutated line content', () => {",
+  "    const __filename = fileURLToPath(import.meta.url);",
+  "    const __dirname = path.dirname(__filename);",
+  "    const repoRoot = path.resolve(__dirname, '..');",
+  "    const targetFile = path.join(repoRoot, " + JSON.stringify(filePath) + ");",
+  "    const content = readFileSync(targetFile, 'utf8');",
+  "    const lines = content.split(/\\r?\\n/);",
+  "    const lineText = lines[" + (line - 1) + "] ?? '';",
+  "    expect(lineText).toContain(" + originalEsc + ");",
+  "    expect(lineText).not.toContain(" + mutatedEsc + ");",
+  "  });",
+  "});",
+  ""
+].join("\n");
+
+writeFileSync(absOut, test, 'utf8');
+
+const result = {
+  final_text: JSON.stringify({ newTestFilePath }),
+  outcome: 'succeeded',
+  session_id: "sess-fake-" + mutantId,
+  usage: { cost: 0.123 }
+};
+
+process.stdout.write(JSON.stringify(result));
+process.exit(0);
+      `,
+      'utf8'
+    );
+    const prevTirionBin = process.env.BUGDRILL_TIRION_BIN;
+    process.env.BUGDRILL_TIRION_BIN = fakeBinPath;
+
     const nowIso = new Date().toISOString();
     const seededOutcomes = survivedWorkItems.map((w) => ({
       itemId: w.id,
@@ -430,24 +524,33 @@ describe("real mutation testing", () => {
             return line ? line.slice(prefix.length).trim() : "";
           }
 
-          if (!hasToolOutput && promptText.includes("call record_mutation_result")) {
+          if (!hasToolOutput && promptText.includes("call run_tirion_for_mutant")) {
             const itemId = parsePromptField(promptText, "itemId");
             const filePath = parsePromptField(promptText, "filePath");
             const lineStr = parsePromptField(promptText, "line");
+            const columnStr = parsePromptField(promptText, "column");
+            const kind = parsePromptField(promptText, "kind");
+            const original = parsePromptField(promptText, "original");
+            const mutated = parsePromptField(promptText, "mutated");
+            const snippet = parsePromptField(promptText, "snippet");
+
             const line = Number.parseInt(lineStr, 10) || 1;
+            const column = Number.parseInt(columnStr, 10) || 1;
 
             return {
               toolCalls: [
                 {
-                  id: `tool:record:${call}`,
-                  name: "record_mutation_result",
+                  id: `tool:tirion:${call}`,
+                  name: "run_tirion_for_mutant",
                   arguments: {
                     itemId,
                     filePath,
                     line,
-                    status: "completed",
-                    summary: "Writer recorded regression plan.",
-                    suggestedTest: "expect(true).toBe(true)"
+                    column,
+                    kind,
+                    original,
+                    mutated,
+                    snippet
                   }
                 }
               ]
@@ -504,6 +607,10 @@ describe("real mutation testing", () => {
     const logText = await readFile(summary.logFilePath, "utf8");
     expect(logText).toContain("scout.skipped");
     expect(logText).toContain("writer.item.skipped");
+
+    // Cleanup fake Tirion env.
+    if (prevTirionBin === undefined) delete process.env.BUGDRILL_TIRION_BIN;
+    else process.env.BUGDRILL_TIRION_BIN = prevTirionBin;
   }, 180_000);
 
   it("kills a hanging test command after the timeout and reports timeout status", async () => {
