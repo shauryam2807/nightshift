@@ -112,7 +112,7 @@ describe("runTirion headless client", () => {
     }
   }, 30_000);
 
-  it("retries on exit 75 and then succeeds", async () => {
+  it("throws on exit 75 (non-zero exit is a failure)", async () => {
     const dir = await makeTempDir("tirion-fake-retry-");
     const promptFile = path.join(dir, "prompt.txt");
     await writeFile(promptFile, "pong", "utf8");
@@ -129,11 +129,12 @@ describe("runTirion headless client", () => {
     process.env.FAKE_TIRION_COUNTER_FILE = counterFile;
 
     try {
-      const res = await runTirion({ promptFile, cwd: dir, timeoutSec: 5 });
-      expect(res.final_text).toBe("pong");
+      await expect(runTirion({ promptFile, cwd: dir, timeoutSec: 5 })).rejects.toThrow(
+        /Tirion failed \(exitCode=75\).*connection lost/s
+      );
 
       const counter = Number(await readFile(counterFile, "utf8"));
-      expect(counter).toBe(2);
+      expect(counter).toBe(1);
     } finally {
       if (prev === undefined) delete process.env.BUGDRILL_TIRION_BIN;
       else process.env.BUGDRILL_TIRION_BIN = prev;

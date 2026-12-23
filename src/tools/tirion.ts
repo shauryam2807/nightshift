@@ -112,8 +112,16 @@ async function runOnce(opts: {
   const { testPromptFile, cwd, timeoutSec, resumeSessionId, executable, executableArgsPrefix } = opts;
 
   const promptArg = `@${testPromptFile}`;
+
+  const providerProfile = (process.env.BUGDRILL_TIRION_PROVIDER?.trim() || "github_copilot");
+  const baseModel = (process.env.BUGDRILL_TIRION_MODEL?.trim() || "gpt-5.4-nano");
+
   const args: string[] = [
     ...executableArgsPrefix,
+    "--build-provider-profile",
+    providerProfile,
+    "--build-base-model",
+    baseModel,
     "--prompt",
     promptArg,
     "--cd",
@@ -151,14 +159,6 @@ async function runOnce(opts: {
   return { exitCode: exitResult.exitCode, stdout, stderr };
 }
 
-function classifyExitCode(exitCode: number | null): "ok" | "retry" | "cancel" | "failed" {
-  if (exitCode === 0) return "ok";
-  if (exitCode === 75) return "retry";
-  if (exitCode === 130 || exitCode === 143) return "cancel";
-  if (exitCode === 1 || exitCode === 2 || exitCode === 3) return "failed";
-  return "failed";
-}
-
 export async function runTirion(params: RunTirionParams): Promise<RunTirionResult> {
   const tirionBin = process.env.BUGDRILL_TIRION_BIN?.trim() || "tirion";
 
@@ -170,53 +170,32 @@ export async function runTirion(params: RunTirionParams): Promise<RunTirionResul
   // Create a temp runs directory for Tirion if it needs it.
   // (No disk writes required by this helper, but this makes temp-folder calls deterministic.)
   const timeoutSec = Math.max(1, Math.floor(params.timeoutSec));
+  const { exitCode, stdout, stderr } = await runOnce({
+    testPromptFile: promptFileAbs,
+    cwd: params.cwd,
+    timeoutSec,
+    executable,
+    executableArgsPrefix: executableArgsPrefix,
+    ...(params.resumeSessionId ? { resumeSessionId: params.resumeSessionId } : {})
+  });
 
-  const maxAttempts = 3;
-  let lastError: unknown = undefined;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const { exitCode, stdout, stderr } = await runOnce({
-      testPromptFile: promptFileAbs,
-      cwd: params.cwd,
-      timeoutSec,
-      executable,
-      executableArgsPrefix: executableArgsPrefix,
-      ...(params.resumeSessionId ? { resumeSessionId: params.resumeSessionId } : {})
-    });
-
-    const classification = classifyExitCode(exitCode);
-
-    if (classification === "ok") {
-      const parsed = parseResultJson(stdout);
-      const cost = extractCost(parsed.usage);
-      return {
-        final_text: parsed.final_text,
-        outcome: parsed.outcome,
-        session_id: parsed.session_id,
-        usage: parsed.usage,
-        ...(cost !== undefined ? { cost } : {})
-      };
-    }
-
-    if (classification === "cancel") {
-      throw new Error(`Tirion cancelled (exitCode=${exitCode}). stderr: ${stderr}`);
-    }
-
-    if (classification === "retry") {
-      lastError = new Error(`Tirion connection lost (exitCode=75) on attempt ${attempt}`);
-      if (attempt === maxAttempts) break;
-
-      // Minimal exponential backoff; fast enough for unit tests.
-      const delayMs = 250 * attempt;
-      await new Promise((r) => setTimeout(r, delayMs));
-      continue;
-    }
-
-    // classification === 'failed'
-    const message = `Tirion failed (exitCode=${exitCode}). stderr: ${stderr}`;
-    throw new Error(message);
+  if (exitCode === 0) {
+    const parsed = parseResultJson(stdout);
+    const cost = extractCost(parsed.usage);
+    return {
+      final_text: parsed.final_text,
+      outcome: parsed.outcome,
+      session_id: parsed.session_id,
+      usage: parsed.usage,
+      ...(cost !== undefined ? { cost } : {})
+    };
   }
 
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  // Any non-zero exit code is a failure. Never treat it as recoverable.
+  if (exitCode === 130 || exitCode === 143) {
+    throw new Error(`Tirion cancelled (exitCode=${exitCode}). stderr: ${stderr}`);
+  }
+
+  throw new Error(`Tirion failed (exitCode=${exitCode}). stderr: ${stderr}`);
 }
 
